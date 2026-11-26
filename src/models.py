@@ -49,7 +49,7 @@ class User(SQLModel, table=True):
     """The user table. We never store the password itself, only a hash of it.
 
     is_admin: admins can delete anyone's public pins. Make someone an admin
-    with `python -m app.make_admin <username>`.
+    with `python -m src.make_admin <username>`.
     public_ban_until: if this is in the future, the user can't make pins
     public until then (an admin can set it when deleting one of their pins).
     """

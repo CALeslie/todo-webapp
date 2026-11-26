@@ -1,7 +1,7 @@
 """Make a user an admin (or take it away). Run from the todo-api folder:
 
-    python -m app.make_admin alice           # alice becomes an admin
-    python -m app.make_admin alice --remove  # alice is a normal user again
+    python -m src.make_admin alice           # alice becomes an admin
+    python -m src.make_admin alice --remove  # alice is a normal user again
 
 There's deliberately no API endpoint for this: only someone who can run
 commands on the server (you) can create admins.
@@ -11,8 +11,8 @@ import argparse
 
 from sqlmodel import Session, select
 
-from app.database import create_db_and_tables, engine
-from app.models import User
+from src.database import create_db_and_tables, engine
+from src.models import User
 
 
 def set_admin(session: Session, username: str, is_admin: bool) -> bool:

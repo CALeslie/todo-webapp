@@ -1,4 +1,4 @@
-// Vite builds the React page into ../app/static, where FastAPI serves it at /ui.
+// Vite builds the React page into ../src/static, where FastAPI serves it at /ui.
 // `npm run dev` instead serves it at http://localhost:5173/ui/ with instant
 // reloads, and passes API calls through to the FastAPI server on port 8000.
 import { defineConfig } from "vite";
@@ -10,7 +10,7 @@ export default defineConfig({
   plugins: [react()],
   base: "/ui/",
   build: {
-    outDir: "../app/static",
+    outDir: "../src/static",
     emptyOutDir: true,
   },
   server: {

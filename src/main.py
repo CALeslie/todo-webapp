@@ -1,12 +1,12 @@
 """A beginner-friendly to-do API.
 
-Run it with:   fastapi dev app/main.py
+Run it with:   fastapi dev src/main.py
 Then open:     http://127.0.0.1:8000/docs   (interactive API docs)
           or:  http://127.0.0.1:8000/ui     (simple page to view and edit your to-dos)
 
 To-dos are stored in a SQLite database file (todos.db), so they are kept
 when the server restarts. Every to-do belongs to a user, and you only ever
-see and change your own (see app/auth.py for how login works).
+see and change your own (see src/auth.py for how login works).
 """
 
 import math
@@ -21,11 +21,11 @@ from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 from sqlmodel import Session, func, select
 
-from app.auth import CurrentUser
-from app.auth import router as auth_router
-from app.database import SessionDep, create_db_and_tables
-from app.models import PublicPin, Todo, TodoCreate, TodoOrder, TodoPublic, TodoUpdate, User, as_utc
-from app.moderation import router as moderation_router
+from src.auth import CurrentUser
+from src.auth import router as auth_router
+from src.database import SessionDep, create_db_and_tables
+from src.models import PublicPin, Todo, TodoCreate, TodoOrder, TodoPublic, TodoUpdate, User, as_utc
+from src.moderation import router as moderation_router
 
 
 @asynccontextmanager

@@ -11,9 +11,9 @@ from fastapi.testclient import TestClient
 from sqlmodel import Session, SQLModel, create_engine
 from sqlmodel.pool import StaticPool
 
-from app.database import get_session
-from app.main import app
-from app.ratelimit import login_limiter
+from src.database import get_session
+from src.main import app
+from src.ratelimit import login_limiter
 
 
 @pytest.fixture
@@ -361,7 +361,7 @@ def test_cannot_make_someone_elses_todo_public(anon):
 def mod(anon):
     """Three users: admin "ada", and "alice" and "bob" who post public pins.
     Returns (client, headers by name)."""
-    from app.make_admin import set_admin
+    from src.make_admin import set_admin
 
     users = {name: login_headers(anon, name) for name in ["ada", "alice", "bob"]}
     session = next(app.dependency_overrides[get_session]())
@@ -383,7 +383,7 @@ def test_me_says_who_is_admin(mod):
 
 
 def test_make_admin_reports_unknown_users(anon):
-    from app.make_admin import set_admin
+    from src.make_admin import set_admin
 
     session = next(app.dependency_overrides[get_session]())
     assert set_admin(session, "nobody", True) is False
@@ -471,7 +471,7 @@ def test_ban_ends(mod):
 
     from sqlmodel import select
 
-    from app.models import User
+    from src.models import User
 
     client, h = mod
     pin_id = pin(client, h["alice"], "Park")
@@ -509,7 +509,7 @@ def test_delete_account_wipes_everything_it_owns(mod):
 
     from sqlmodel import select
 
-    from app.models import Notice, Todo, User
+    from src.models import Notice, Todo, User
     session = next(app.dependency_overrides[get_session]())
     assert session.exec(select(User).where(User.username == "alice")).first() is None
     alice_left = session.exec(select(Todo).where(Todo.title.in_(["Public park", "Home", "Plain task"]))).all()
@@ -613,7 +613,7 @@ def test_one_address_cant_try_many_accounts(anon):
 
 
 def test_blocks_expire():
-    from app.ratelimit import MAX_PER_ACCOUNT, WINDOW_SECONDS, LoginLimiter
+    from src.ratelimit import MAX_PER_ACCOUNT, WINDOW_SECONDS, LoginLimiter
 
     now = [1000.0]
     limiter = LoginLimiter(clock=lambda: now[0])

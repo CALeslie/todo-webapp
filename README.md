@@ -7,7 +7,7 @@ request validation, status codes, a SQLite database, and tests.
 
 ```
 todo-webapp/
-├── app/
+├── src/
 │   ├── main.py      # the FastAPI app and the to-do endpoints
 │   ├── auth.py      # user accounts, passwords and login tokens
 │   ├── moderation.py  # admins removing public pins, notices, bans
@@ -18,7 +18,7 @@ todo-webapp/
 │   └── static/      # the built web page served at /ui (made by `npm run build`)
 ├── frontend/        # the web page's source: a React app built with Vite
 │   ├── package.json
-│   ├── vite.config.js   # builds into app/static; dev server proxies the API
+│   ├── vite.config.js   # builds into src/static; dev server proxies the API
 │   ├── index.html
 │   ├── public/
 │   │   └── tile-sw.js   # keeps map tiles you've viewed (see "Map tiles")
@@ -58,7 +58,7 @@ server or the tests; your prompt shows `(.venv)` while it's active.
 ## Run the server
 
 ```powershell
-fastapi dev app/main.py
+fastapi dev src/main.py
 ```
 
 Then open:
@@ -73,7 +73,7 @@ Then open:
 ## The web page
 
 The page is a React app in [frontend/](frontend/). FastAPI serves the built
-copy in `app/static`, which is already there, so you only need Node.js
+copy in `src/static`, which is already there, so you only need Node.js
 (<https://nodejs.org>) if you change the page.
 
 ```powershell
@@ -98,7 +98,7 @@ npm run build
 
 The built `index.html` and `tile-sw.js` are sent with `Cache-Control:
 no-cache`, so a reload always picks up a new build. The JavaScript and CSS in
-`app/static/assets` have a hash of their contents in their names, so they're
+`src/static/assets` have a hash of their contents in their names, so they're
 cached for a year: a changed file always gets a new name.
 
 ## Users and login
@@ -129,7 +129,7 @@ attempts get **429 Too Many Requests** (with a `Retry-After` header) until
 the oldest failures are 15 minutes old. That includes the right password.
 A successful login clears the count for that username and address. Account
 deletion is guarded by the same limit. The counts live in memory
-([app/ratelimit.py](app/ratelimit.py)), so they reset when the server restarts.
+([src/ratelimit.py](src/ratelimit.py)), so they reset when the server restarts.
 
 ### Deleting an account
 
@@ -160,7 +160,7 @@ will create a new, empty `todos.db` wherever you are.
   without losing data.
 - **Look inside:** open `todos.db` with a free viewer such as
   [DB Browser for SQLite](https://sqlitebrowser.org/), or set `echo=True` in
-  `app/database.py` to print every SQL query the app runs.
+  `src/database.py` to print every SQL query the app runs.
 
 ## Due dates
 
@@ -205,7 +205,7 @@ create admins: run this in the `todo-webapp` folder (the user must have
 registered first):
 
 ```powershell
-python -m app.make_admin alice
+python -m src.make_admin alice
 ```
 
 Add `--remove` to take it away again. An admin sees an **Admin** badge next to

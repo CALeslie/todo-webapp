@@ -26,9 +26,9 @@ from fastapi.security import OAuth2PasswordBearer, OAuth2PasswordRequestForm
 from pwdlib import PasswordHash
 from sqlmodel import Session, delete, select, update
 
-from app.database import SessionDep
-from app.models import AccountDeletion, Me, Notice, Todo, Token, User, UserCreate, UserPublic
-from app.ratelimit import login_limiter
+from src.database import SessionDep
+from src.models import AccountDeletion, Me, Notice, Todo, Token, User, UserCreate, UserPublic
+from src.ratelimit import login_limiter
 
 ALGORITHM = "HS256"
 ACCESS_TOKEN_EXPIRE = timedelta(days=1)
@@ -89,7 +89,7 @@ def get_current_user(token: Annotated[str, Depends(oauth2_scheme)], session: Ses
 
 def authenticate(session: Session, request: Request, username: str, password: str) -> User:
     """Check a username and password. Returns the user, or replies 401.
-    Replies 429 instead after too many recent failures (see app/ratelimit.py)."""
+    Replies 429 instead after too many recent failures (see src/ratelimit.py)."""
     address = request.client.host if request.client else "unknown"
     login_limiter.check(address, username)
     user = session.exec(select(User).where(User.username == username)).first()

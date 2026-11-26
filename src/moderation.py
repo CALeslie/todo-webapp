@@ -15,9 +15,9 @@ from datetime import timedelta
 from fastapi import APIRouter, HTTPException, status
 from sqlmodel import select, update
 
-from app.auth import AdminUser, CurrentUser
-from app.database import SessionDep
-from app.models import Notice, NoticePublic, PinRemoval, Todo, User, as_utc, utc_now
+from src.auth import AdminUser, CurrentUser
+from src.database import SessionDep
+from src.models import Notice, NoticePublic, PinRemoval, Todo, User, as_utc, utc_now
 
 router = APIRouter()
 
