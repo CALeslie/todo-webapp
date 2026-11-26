@@ -1,0 +1,641 @@
+"""Tests for the to-do API. Run them with:   pytest
+
+Each test gets a brand-new, empty database that lives only in memory,
+so the tests never touch your real todos.db file.
+"""
+
+import re
+
+import pytest
+from fastapi.testclient import TestClient
+from sqlmodel import Session, SQLModel, create_engine
+from sqlmodel.pool import StaticPool
+
+from app.database import get_session
+from app.main import app
+from app.ratelimit import login_limiter
+
+
+@pytest.fixture
+def anon():
+    """A client that is not logged in, with its own empty database."""
+    # "sqlite://" with no file name means an in-memory database.
+    # StaticPool makes every connection share that one database.
+    engine = create_engine(
+        "sqlite://",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+    )
+    SQLModel.metadata.create_all(engine)
+
+    def get_test_session():
+        with Session(engine) as session:
+            yield session
+
+    # Swap the real database dependency for the test one.
+    app.dependency_overrides[get_session] = get_test_session
+    login_limiter.reset()  # each test starts with no failed logins remembered
+    yield TestClient(app)
+    app.dependency_overrides.clear()
+    login_limiter.reset()
+
+
+def login_headers(client, username, password="password123"):
+    """Register a user, log in, and return the header that proves who they are."""
+    client.post("/auth/register", json={"username": username, "password": password})
+    response = client.post("/auth/token", data={"username": username, "password": password})
+    assert response.status_code == 200
+    return {"Authorization": f"Bearer {response.json()['access_token']}"}
+
+
+@pytest.fixture
+def client(anon):
+    """A client logged in as "alice". Every request it makes sends her token."""
+    anon.headers.update(login_headers(anon, "alice"))
+    return anon
+
+
+# --- Accounts and login ---------------------------------------------------------
+
+
+def test_root(anon):
+    response = anon.get("/")
+    assert response.status_code == 200
+    assert response.json()["status"] == "ok"
+
+
+def test_register_and_me(anon):
+    response = anon.post("/auth/register", json={"username": "alice", "password": "password123"})
+    assert response.status_code == 201
+    assert response.json() == {"id": 1, "username": "alice"}  # no password hash!
+
+    headers = login_headers(anon, "alice")
+    assert anon.get("/auth/me", headers=headers).json()["username"] == "alice"
+
+
+def test_duplicate_username_is_rejected(anon):
+    anon.post("/auth/register", json={"username": "alice", "password": "password123"})
+    response = anon.post("/auth/register", json={"username": "alice", "password": "different1"})
+    assert response.status_code == 409
+
+
+def test_short_password_is_rejected(anon):
+    response = anon.post("/auth/register", json={"username": "alice", "password": "short"})
+    assert response.status_code == 422
+
+
+def test_wrong_password_is_rejected(anon):
+    anon.post("/auth/register", json={"username": "alice", "password": "password123"})
+    response = anon.post("/auth/token", data={"username": "alice", "password": "wrong-password"})
+    assert response.status_code == 401
+    response = anon.post("/auth/token", data={"username": "nobody", "password": "password123"})
+    assert response.status_code == 401
+
+
+def test_todos_need_a_login(anon):
+    assert anon.get("/todos").status_code == 401
+    assert anon.post("/todos", json={"title": "Sneaky"}).status_code == 401
+    bad = {"Authorization": "Bearer not-a-real-token"}
+    assert anon.get("/todos", headers=bad).status_code == 401
+
+
+def test_users_only_see_their_own_todos(anon):
+    alice = login_headers(anon, "alice")
+    bob = login_headers(anon, "bob")
+    anon.post("/todos", json={"title": "Alice's task"}, headers=alice)
+    anon.post("/todos", json={"title": "Bob's task"}, headers=bob)
+
+    assert [t["title"] for t in anon.get("/todos", headers=alice).json()] == ["Alice's task"]
+    assert [t["title"] for t in anon.get("/todos", headers=bob).json()] == ["Bob's task"]
+
+
+def test_users_cannot_touch_each_others_todos(anon):
+    alice = login_headers(anon, "alice")
+    bob = login_headers(anon, "bob")
+    todo_id = anon.post("/todos", json={"title": "Alice's task"}, headers=alice).json()["id"]
+
+    # To Bob, Alice's to-do looks exactly like one that doesn't exist.
+    assert anon.get(f"/todos/{todo_id}", headers=bob).status_code == 404
+    assert anon.patch(f"/todos/{todo_id}", json={"done": True}, headers=bob).status_code == 404
+    assert anon.delete(f"/todos/{todo_id}", headers=bob).status_code == 404
+    # ...and it's unchanged for Alice.
+    assert anon.get(f"/todos/{todo_id}", headers=alice).json()["done"] is False
+
+
+# --- To-dos (as a logged-in user) -----------------------------------------------
+
+
+def test_create_and_read_todo(client):
+    response = client.post("/todos", json={"title": "Learn FastAPI"})
+    assert response.status_code == 201
+    created = response.json()
+    assert created == {
+        "id": 1,
+        "title": "Learn FastAPI",
+        "description": None,
+        "done": False,
+        "latitude": None,
+        "longitude": None,
+        "due_at": None,
+        "is_public": False,
+    }
+
+    response = client.get("/todos/1")
+    assert response.status_code == 200
+    assert response.json() == created
+
+
+def test_list_and_filter_todos(client):
+    client.post("/todos", json={"title": "A"})
+    client.post("/todos", json={"title": "B", "done": True})
+
+    assert len(client.get("/todos").json()) == 2
+    done = client.get("/todos", params={"done": True}).json()
+    assert [t["title"] for t in done] == ["B"]
+
+
+def test_pagination(client):
+    for i in range(5):
+        client.post("/todos", json={"title": f"Item {i}"})
+    page = client.get("/todos", params={"limit": 2, "offset": 2}).json()
+    assert [t["title"] for t in page] == ["Item 2", "Item 3"]
+
+
+def test_update_todo_only_changes_sent_fields(client):
+    client.post("/todos", json={"title": "Write tests", "description": "pytest"})
+    response = client.patch("/todos/1", json={"done": True})
+    assert response.status_code == 200
+    body = response.json()
+    assert body["done"] is True
+    assert body["title"] == "Write tests"
+    assert body["description"] == "pytest"
+
+
+def test_delete_todo(client):
+    client.post("/todos", json={"title": "Temporary"})
+    assert client.delete("/todos/1").status_code == 204
+    assert client.get("/todos/1").status_code == 404
+
+
+def test_missing_todo_returns_404(client):
+    assert client.get("/todos/999").status_code == 404
+    assert client.patch("/todos/999", json={"done": True}).status_code == 404
+    assert client.delete("/todos/999").status_code == 404
+
+
+def test_empty_title_is_rejected(client):
+    response = client.post("/todos", json={"title": ""})
+    assert response.status_code == 422
+    response = client.patch("/todos/1", json={"title": ""})
+    assert response.status_code == 422
+
+
+# --- Order ----------------------------------------------------------------------
+
+
+def titles(client, **params):
+    return [t["title"] for t in client.get("/todos", params=params).json()]
+
+
+def test_open_todos_come_before_done_ones(client):
+    client.post("/todos", json={"title": "A"})
+    client.post("/todos", json={"title": "B"})
+    client.post("/todos", json={"title": "C"})
+    client.patch("/todos/1", json={"done": True})
+    assert titles(client) == ["B", "C", "A"]
+
+
+def test_new_todos_go_to_the_end(client):
+    for title in ["A", "B", "C"]:
+        client.post("/todos", json={"title": title})
+    assert titles(client) == ["A", "B", "C"]
+
+
+def test_reorder_all(client):
+    for title in ["A", "B", "C"]:
+        client.post("/todos", json={"title": title})
+    assert client.put("/todos/order", json={"ids": [3, 1, 2]}).status_code == 204
+    assert titles(client) == ["C", "A", "B"]
+
+
+def test_reorder_some_leaves_the_rest_in_place(client):
+    for title in ["A", "B", "C", "D"]:
+        client.post("/todos", json={"title": title})
+    # Swap B and D only. A and C keep their places.
+    assert client.put("/todos/order", json={"ids": [4, 2]}).status_code == 204
+    assert titles(client) == ["A", "D", "C", "B"]
+
+
+def test_reorder_rejects_bad_ids(client):
+    client.post("/todos", json={"title": "A"})
+    client.post("/todos", json={"title": "B"})
+    assert client.put("/todos/order", json={"ids": [1, 1]}).status_code == 422
+    assert client.put("/todos/order", json={"ids": [1, 999]}).status_code == 404
+    assert client.put("/todos/order", json={"ids": []}).status_code == 422
+    assert titles(client) == ["A", "B"]  # nothing changed
+
+
+def test_cannot_reorder_someone_elses_todos(anon):
+    alice = login_headers(anon, "alice")
+    bob = login_headers(anon, "bob")
+    anon.post("/todos", json={"title": "A1"}, headers=alice)
+    anon.post("/todos", json={"title": "A2"}, headers=alice)
+    response = anon.put("/todos/order", json={"ids": [2, 1]}, headers=bob)
+    assert response.status_code == 404
+
+
+# --- Map pins -------------------------------------------------------------------
+
+
+def test_location_is_optional(client):
+    todo = client.post("/todos", json={"title": "No pin"}).json()
+    assert todo["latitude"] is None and todo["longitude"] is None
+
+
+def test_create_with_location(client):
+    response = client.post("/todos", json={"title": "Post office", "latitude": 51.5, "longitude": -0.12})
+    assert response.status_code == 201
+    assert (response.json()["latitude"], response.json()["longitude"]) == (51.5, -0.12)
+
+
+def test_pin_move_and_unpin(client):
+    client.post("/todos", json={"title": "Bank"})
+    pinned = client.patch("/todos/1", json={"latitude": 40.7, "longitude": -74.0}).json()
+    assert (pinned["latitude"], pinned["longitude"]) == (40.7, -74.0)
+
+    # Changing other fields leaves the pin alone.
+    assert client.patch("/todos/1", json={"done": True}).json()["latitude"] == 40.7
+
+    unpinned = client.patch("/todos/1", json={"latitude": None, "longitude": None}).json()
+    assert unpinned["latitude"] is None and unpinned["longitude"] is None
+
+
+def test_half_a_location_is_rejected(client):
+    assert client.post("/todos", json={"title": "X", "latitude": 10}).status_code == 422
+    client.post("/todos", json={"title": "Y", "latitude": 1, "longitude": 2})
+    # Removing only one half would leave a broken pin.
+    assert client.patch("/todos/1", json={"latitude": None}).status_code == 422
+    assert client.get("/todos/1").json()["latitude"] == 1
+
+
+def test_out_of_range_location_is_rejected(client):
+    assert client.post("/todos", json={"title": "X", "latitude": 91, "longitude": 0}).status_code == 422
+    assert client.post("/todos", json={"title": "X", "latitude": 0, "longitude": 181}).status_code == 422
+
+
+# --- Due dates ------------------------------------------------------------------
+
+
+def test_due_date_is_optional_and_sent_back_in_utc(client):
+    assert client.post("/todos", json={"title": "Whenever"}).json()["due_at"] is None
+    todo = client.post("/todos", json={"title": "Dentist", "due_at": "2026-12-01T10:30:00+01:00"}).json()
+    assert todo["due_at"] == "2026-12-01T09:30:00Z"  # converted to UTC
+    assert client.get(f"/todos/{todo['id']}").json()["due_at"] == "2026-12-01T09:30:00Z"
+
+
+def test_change_and_remove_due_date(client):
+    client.post("/todos", json={"title": "Dentist"})
+    assert client.patch("/todos/1", json={"due_at": "2026-12-02T08:00:00Z"}).json()["due_at"] == "2026-12-02T08:00:00Z"
+    assert client.patch("/todos/1", json={"done": True}).json()["due_at"] == "2026-12-02T08:00:00Z"
+    assert client.patch("/todos/1", json={"due_at": None}).json()["due_at"] is None
+
+
+def test_bad_due_date_is_rejected(client):
+    assert client.post("/todos", json={"title": "X", "due_at": "next tuesday"}).status_code == 422
+
+
+# --- Public pins ----------------------------------------------------------------
+
+
+def test_only_pinned_todos_can_be_public(client):
+    assert client.post("/todos", json={"title": "X", "is_public": True}).status_code == 422
+    client.post("/todos", json={"title": "Y"})
+    assert client.patch("/todos/1", json={"is_public": True}).status_code == 422
+
+
+def test_unpinning_makes_a_todo_private(client):
+    client.post("/todos", json={"title": "Park", "latitude": 1, "longitude": 2, "is_public": True})
+    todo = client.patch("/todos/1", json={"latitude": None, "longitude": None}).json()
+    assert todo["is_public"] is False
+    # Pinning it again doesn't make it public again by itself.
+    assert client.patch("/todos/1", json={"latitude": 3, "longitude": 4}).json()["is_public"] is False
+
+
+def test_public_pins_show_everyones_public_pins_with_usernames(anon):
+    alice = login_headers(anon, "alice")
+    bob = login_headers(anon, "bob")
+    anon.post("/todos", json={"title": "Alice public", "description": "Come along",
+                              "latitude": 1, "longitude": 2, "is_public": True}, headers=alice)
+    anon.post("/todos", json={"title": "Alice private", "latitude": 3, "longitude": 4}, headers=alice)
+    anon.post("/todos", json={"title": "Alice unpinned"}, headers=alice)
+    anon.post("/todos", json={"title": "Bob public", "latitude": 5, "longitude": 6,
+                              "is_public": True, "due_at": "2026-12-01T09:00:00Z"}, headers=bob)
+
+    pins = anon.get("/pins/public", headers=bob).json()
+    assert [(p["title"], p["username"]) for p in pins] == [("Alice public", "alice"), ("Bob public", "bob")]
+    assert pins[0]["description"] == "Come along"
+    assert pins[1]["due_at"] == "2026-12-01T09:00:00Z"
+    assert "user_id" not in pins[0] and "hashed_password" not in pins[0]
+
+    # Making it private takes it off everyone's map.
+    anon.patch("/todos/1", json={"is_public": False}, headers=alice)
+    assert [p["title"] for p in anon.get("/pins/public", headers=bob).json()] == ["Bob public"]
+
+
+def test_public_pins_need_a_login(anon):
+    assert anon.get("/pins/public").status_code == 401
+
+
+def test_cannot_make_someone_elses_todo_public(anon):
+    alice = login_headers(anon, "alice")
+    bob = login_headers(anon, "bob")
+    anon.post("/todos", json={"title": "Secret", "latitude": 1, "longitude": 2}, headers=alice)
+    assert anon.patch("/todos/1", json={"is_public": True}, headers=bob).status_code == 404
+    assert anon.get("/pins/public", headers=alice).json() == []
+
+
+# --- Admins, removed pins and notices -------------------------------------------
+
+
+@pytest.fixture
+def mod(anon):
+    """Three users: admin "ada", and "alice" and "bob" who post public pins.
+    Returns (client, headers by name)."""
+    from app.make_admin import set_admin
+
+    users = {name: login_headers(anon, name) for name in ["ada", "alice", "bob"]}
+    session = next(app.dependency_overrides[get_session]())
+    assert set_admin(session, "ada", True)
+    session.close()
+    return anon, users
+
+
+def pin(client, headers, title, public=True):
+    body = {"title": title, "description": f"About {title}", "latitude": 1, "longitude": 2, "is_public": public}
+    return client.post("/todos", json=body, headers=headers).json()["id"]
+
+
+def test_me_says_who_is_admin(mod):
+    client, h = mod
+    assert client.get("/auth/me", headers=h["ada"]).json()["is_admin"] is True
+    me = client.get("/auth/me", headers=h["alice"]).json()
+    assert me["is_admin"] is False and me["public_ban_until"] is None
+
+
+def test_make_admin_reports_unknown_users(anon):
+    from app.make_admin import set_admin
+
+    session = next(app.dependency_overrides[get_session]())
+    assert set_admin(session, "nobody", True) is False
+
+
+def test_only_admins_can_remove_pins(mod):
+    client, h = mod
+    pin_id = pin(client, h["alice"], "Park")
+    response = client.request("DELETE", f"/admin/pins/{pin_id}", json={"reason": "No"}, headers=h["bob"])
+    assert response.status_code == 403
+    assert client.get(f"/todos/{pin_id}", headers=h["alice"]).status_code == 200
+
+
+def test_admin_can_only_remove_public_pins(mod):
+    client, h = mod
+    private_id = pin(client, h["alice"], "Home", public=False)
+    response = client.request("DELETE", f"/admin/pins/{private_id}", json={"reason": "x"}, headers=h["ada"])
+    assert response.status_code == 404
+    response = client.request("DELETE", "/admin/pins/999", json={"reason": "x"}, headers=h["ada"])
+    assert response.status_code == 404
+
+
+def test_removal_needs_a_reason(mod):
+    client, h = mod
+    pin_id = pin(client, h["alice"], "Park")
+    response = client.request("DELETE", f"/admin/pins/{pin_id}", json={"reason": ""}, headers=h["ada"])
+    assert response.status_code == 422
+
+
+def test_removing_a_pin_deletes_it_and_leaves_a_notice(mod):
+    client, h = mod
+    pin_id = pin(client, h["alice"], "Park")
+    response = client.request("DELETE", f"/admin/pins/{pin_id}", json={"reason": "Spam"}, headers=h["ada"])
+    assert response.status_code == 204
+
+    assert client.get(f"/todos/{pin_id}", headers=h["alice"]).status_code == 404
+    assert client.get("/pins/public", headers=h["bob"]).json() == []
+
+    notices = client.get("/notices", headers=h["alice"]).json()
+    assert [(n["pin_title"], n["reason"], n["ban_until"]) for n in notices] == [("Park", "Spam", None)]
+    assert client.get("/notices", headers=h["bob"]).json() == []  # only the owner sees it
+
+    # No ban: alice can still post public pins.
+    assert client.post("/todos", json={"title": "New", "latitude": 1, "longitude": 2, "is_public": True},
+                       headers=h["alice"]).status_code == 201
+
+
+def test_dismissed_notices_dont_come_back(mod):
+    client, h = mod
+    pin_id = pin(client, h["alice"], "Park")
+    client.request("DELETE", f"/admin/pins/{pin_id}", json={"reason": "Spam"}, headers=h["ada"])
+    notice_id = client.get("/notices", headers=h["alice"]).json()[0]["id"]
+
+    assert client.post(f"/notices/{notice_id}/dismiss", headers=h["bob"]).status_code == 404  # not bob's
+    assert client.post(f"/notices/{notice_id}/dismiss", headers=h["alice"]).status_code == 204
+    assert client.get("/notices", headers=h["alice"]).json() == []
+
+
+def test_ban_blocks_public_pins_until_it_ends(mod):
+    client, h = mod
+    first = pin(client, h["alice"], "Park")
+    second = pin(client, h["alice"], "Cafe")
+    response = client.request("DELETE", f"/admin/pins/{first}", json={"reason": "Spam", "ban_days": 7},
+                              headers=h["ada"])
+    assert response.status_code == 204
+
+    notice = client.get("/notices", headers=h["alice"]).json()[0]
+    assert notice["ban_until"] is not None
+    assert client.get("/auth/me", headers=h["alice"]).json()["public_ban_until"] == notice["ban_until"]
+
+    # Her other public pin was made private, and she can't make it public again...
+    assert client.get(f"/todos/{second}", headers=h["alice"]).json()["is_public"] is False
+    assert client.get("/pins/public", headers=h["bob"]).json() == []
+    assert client.patch(f"/todos/{second}", json={"is_public": True}, headers=h["alice"]).status_code == 403
+    assert client.post("/todos", json={"title": "X", "latitude": 1, "longitude": 2, "is_public": True},
+                       headers=h["alice"]).status_code == 403
+    # ...but everything else still works.
+    assert client.post("/todos", json={"title": "Private one", "latitude": 1, "longitude": 2},
+                       headers=h["alice"]).status_code == 201
+    assert client.patch(f"/todos/{second}", json={"done": True}, headers=h["alice"]).status_code == 200
+
+
+def test_ban_ends(mod):
+    from datetime import datetime, timedelta, timezone
+
+    from sqlmodel import select
+
+    from app.models import User
+
+    client, h = mod
+    pin_id = pin(client, h["alice"], "Park")
+    client.request("DELETE", f"/admin/pins/{pin_id}", json={"reason": "x", "ban_days": 1}, headers=h["ada"])
+
+    # Pretend the ban ended an hour ago.
+    session = next(app.dependency_overrides[get_session]())
+    alice = session.exec(select(User).where(User.username == "alice")).one()
+    alice.public_ban_until = datetime.now(timezone.utc) - timedelta(hours=1)
+    session.add(alice)
+    session.commit()
+    session.close()
+
+    assert client.post("/todos", json={"title": "Back", "latitude": 1, "longitude": 2, "is_public": True},
+                       headers=h["alice"]).status_code == 201
+
+
+# --- Deleting an account --------------------------------------------------------
+
+
+def delete_account(client, username, password="password123"):
+    return client.post("/auth/delete-account", json={"username": username, "password": password})
+
+
+def test_delete_account_wipes_everything_it_owns(mod):
+    client, h = mod
+    pin(client, h["alice"], "Public park")                # public pin
+    pin(client, h["alice"], "Home", public=False)         # private pin
+    client.post("/todos", json={"title": "Plain task"}, headers=h["alice"])
+    removed = pin(client, h["alice"], "Spam")
+    client.request("DELETE", f"/admin/pins/{removed}", json={"reason": "x"}, headers=h["ada"])  # a notice
+    bobs = pin(client, h["bob"], "Bob's pin")
+
+    assert delete_account(client, "alice").status_code == 204
+
+    from sqlmodel import select
+
+    from app.models import Notice, Todo, User
+    session = next(app.dependency_overrides[get_session]())
+    assert session.exec(select(User).where(User.username == "alice")).first() is None
+    alice_left = session.exec(select(Todo).where(Todo.title.in_(["Public park", "Home", "Plain task"]))).all()
+    assert alice_left == []
+    assert session.exec(select(Notice)).all() == []
+    session.close()
+
+    # Her public pin is gone from everyone's map; bob's things are untouched.
+    assert [p["title"] for p in client.get("/pins/public", headers=h["bob"]).json()] == ["Bob's pin"]
+    assert client.get(f"/todos/{bobs}", headers=h["bob"]).status_code == 200
+    # Her old login no longer works.
+    assert client.get("/todos", headers=h["alice"]).status_code == 401
+    assert client.post("/auth/token", data={"username": "alice", "password": "password123"}).status_code == 401
+
+
+def test_delete_account_needs_the_right_password(mod):
+    client, h = mod
+    client.post("/todos", json={"title": "Keep me"}, headers=h["alice"])
+    assert delete_account(client, "alice", "wrong-password").status_code == 401
+    assert delete_account(client, "nobody").status_code == 401
+    assert [t["title"] for t in client.get("/todos", headers=h["alice"]).json()] == ["Keep me"]
+
+
+def test_username_is_free_again_after_deleting(anon):
+    old = login_headers(anon, "alice")
+    assert delete_account(anon, "alice").status_code == 204
+    new = login_headers(anon, "alice", "a-new-password")
+    assert anon.get("/auth/me", headers=new).json()["username"] == "alice"
+    # SQLite may give the new account the old id; the old token still mustn't work.
+    assert anon.get("/todos", headers=old).status_code == 401
+
+
+# --- Bad input that used to crash the server (500) ------------------------------
+
+
+def test_null_title_or_done_is_rejected_not_a_crash(client):
+    client.post("/todos", json={"title": "A"})
+    assert client.patch("/todos/1", json={"title": None}).status_code == 422
+    assert client.patch("/todos/1", json={"done": None}).status_code == 422
+    assert client.get("/todos/1").json()["title"] == "A"
+
+
+def test_not_a_number_location_is_rejected(client):
+    for bad in ["NaN", "Infinity", "-Infinity"]:
+        body = '{"title": "x", "latitude": %s, "longitude": 1}' % bad
+        response = client.post("/todos", content=body, headers={"Content-Type": "application/json"})
+        assert response.status_code == 422, bad
+
+
+def test_description_has_a_length_limit(client):
+    assert client.post("/todos", json={"title": "x", "description": "y" * 2000}).status_code == 201
+    assert client.post("/todos", json={"title": "x", "description": "y" * 2001}).status_code == 422
+    assert client.patch("/todos/1", json={"description": "y" * 2001}).status_code == 422
+
+
+def test_list_limit_is_bounded(client):
+    assert client.get("/todos", params={"limit": 0}).status_code == 422
+    assert client.get("/todos", params={"limit": -1}).status_code == 422
+    assert client.get("/todos", params={"limit": 1001}).status_code == 422
+    assert client.get("/todos", params={"offset": -1}).status_code == 422
+    assert client.get("/todos", params={"limit": 1000}).status_code == 200
+
+
+# --- Login rate limiting --------------------------------------------------------
+
+
+def bad_login(client, username="alice"):
+    return client.post("/auth/token", data={"username": username, "password": "wrong-password"})
+
+
+def test_too_many_failed_logins_are_blocked(anon):
+    anon.post("/auth/register", json={"username": "alice", "password": "password123"})
+    for _ in range(5):
+        assert bad_login(anon).status_code == 401
+    blocked = bad_login(anon)
+    assert blocked.status_code == 429
+    assert "Try again in 15 minutes" in blocked.json()["detail"]
+    assert int(blocked.headers["Retry-After"]) > 0
+    # Even the right password is refused while blocked.
+    right = anon.post("/auth/token", data={"username": "alice", "password": "password123"})
+    assert right.status_code == 429
+    # Account deletion is guarded by the same limit.
+    gone = anon.post("/auth/delete-account", json={"username": "alice", "password": "password123"})
+    assert gone.status_code == 429
+
+
+def test_a_successful_login_clears_the_count(anon):
+    anon.post("/auth/register", json={"username": "alice", "password": "password123"})
+    for _ in range(4):
+        bad_login(anon)
+    login_headers(anon, "alice")  # gets it right on the 5th try
+    for _ in range(5):
+        assert bad_login(anon).status_code == 401  # a fresh allowance
+
+
+def test_one_address_cant_try_many_accounts(anon):
+    for i in range(6):  # 6 usernames x 5 tries = 30, the per-address limit
+        for _ in range(5):
+            bad_login(anon, f"user{i}")
+    assert bad_login(anon, "someone-new").status_code == 429
+
+
+def test_blocks_expire():
+    from app.ratelimit import MAX_PER_ACCOUNT, WINDOW_SECONDS, LoginLimiter
+
+    now = [1000.0]
+    limiter = LoginLimiter(clock=lambda: now[0])
+    for _ in range(MAX_PER_ACCOUNT):
+        limiter.failed("1.2.3.4", "alice")
+    with pytest.raises(Exception) as blocked:
+        limiter.check("1.2.3.4", "alice")
+    assert blocked.value.status_code == 429
+    limiter.check("5.6.7.8", "alice")  # a different address isn't blocked
+    now[0] += WINDOW_SECONDS
+    limiter.check("1.2.3.4", "alice")  # the failures have expired
+
+
+# --- The web page -------------------------------------------------------------
+
+def test_page_caching_headers(anon):
+    """The React page is re-checked on every visit; its hashed assets are cached for good."""
+    page = anon.get("/ui/")
+    assert page.status_code == 200
+    assert page.headers["cache-control"] == "no-cache"
+    asset = re.search(r'/ui/(assets/[\w.-]+\.js)', page.text).group(1)
+    response = anon.get(f"/ui/{asset}")
+    assert response.status_code == 200
+    assert "immutable" in response.headers["cache-control"]
+    assert anon.get("/ui/tile-sw.js").headers["cache-control"] == "no-cache"

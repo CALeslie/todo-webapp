@@ -1,0 +1,4 @@
+[tool.pytest.ini_options]
+# Lets tests do `from app import main` when you run `pytest` from this folder.
+pythonpath = ["."]
+testpaths = ["tests"]

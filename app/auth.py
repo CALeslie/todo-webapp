@@ -1,0 +1,170 @@
+"""User accounts and login.
+
+How it works:
+1. A user registers with a username and password. We store a *hash* of the
+   password (argon2), never the password itself.
+2. To log in, the client sends the username and password to /auth/token and
+   gets back an "access token": a JWT, which is a signed string saying
+   "this is user 7, valid until <time>".
+3. The client sends that token on every request in a header:
+       Authorization: Bearer <token>
+   The `CurrentUser` dependency checks the signature and loads the user.
+   Endpoints that take a `user: CurrentUser` parameter require a login.
+
+Nobody can forge a token without the secret key, so keep it secret.
+"""
+
+import os
+import secrets
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Annotated
+
+import jwt
+from fastapi import APIRouter, Depends, HTTPException, Request, status
+from fastapi.security import OAuth2PasswordBearer, OAuth2PasswordRequestForm
+from pwdlib import PasswordHash
+from sqlmodel import Session, delete, select, update
+
+from app.database import SessionDep
+from app.models import AccountDeletion, Me, Notice, Todo, Token, User, UserCreate, UserPublic
+from app.ratelimit import login_limiter
+
+ALGORITHM = "HS256"
+ACCESS_TOKEN_EXPIRE = timedelta(days=1)
+
+
+def load_secret_key() -> str:
+    """Use the SECRET_KEY environment variable if it's set. Otherwise make a
+    random key once and keep it in a .secret_key file (ignored by git), so
+    logins survive server restarts."""
+    if key := os.environ.get("SECRET_KEY"):
+        return key
+    key_file = Path(".secret_key")
+    if key_file.exists():
+        return key_file.read_text().strip()
+    key = secrets.token_hex(32)
+    key_file.write_text(key)
+    return key
+
+
+SECRET_KEY = load_secret_key()
+
+password_hash = PasswordHash.recommended()
+# Used to spend the same time checking a password when the username doesn't
+# exist, so attackers can't tell real usernames apart by response time.
+DUMMY_HASH = password_hash.hash("not-a-real-password")
+
+# Tells FastAPI (and the /docs "Authorize" button) where to log in.
+oauth2_scheme = OAuth2PasswordBearer(tokenUrl="auth/token")
+
+
+def create_access_token(user: User) -> str:
+    expires = datetime.now(timezone.utc) + ACCESS_TOKEN_EXPIRE
+    # "sub" (subject) is the standard JWT field for who the token is about.
+    # "salt" ties the token to this exact account (see User.token_salt).
+    claims = {"sub": str(user.id), "salt": user.token_salt, "exp": expires}
+    return jwt.encode(claims, SECRET_KEY, algorithm=ALGORITHM)
+
+
+def get_current_user(token: Annotated[str, Depends(oauth2_scheme)], session: SessionDep) -> User:
+    """Turn the token from the Authorization header into a User, or reply 401."""
+    unauthorized = HTTPException(
+        status_code=status.HTTP_401_UNAUTHORIZED,
+        detail="Not logged in, or your login has expired",
+        headers={"WWW-Authenticate": "Bearer"},
+    )
+    try:
+        payload = jwt.decode(token, SECRET_KEY, algorithms=[ALGORITHM])
+        user_id = int(payload["sub"])
+    except (jwt.InvalidTokenError, KeyError, ValueError):
+        raise unauthorized
+    user = session.get(User, user_id)
+    # No such user, or a different account now has that id (the old one was
+    # deleted): either way, this token doesn't belong to anyone any more.
+    if user is None or payload.get("salt") != user.token_salt:
+        raise unauthorized
+    return user
+
+
+def authenticate(session: Session, request: Request, username: str, password: str) -> User:
+    """Check a username and password. Returns the user, or replies 401.
+    Replies 429 instead after too many recent failures (see app/ratelimit.py)."""
+    address = request.client.host if request.client else "unknown"
+    login_limiter.check(address, username)
+    user = session.exec(select(User).where(User.username == username)).first()
+    hashed = user.hashed_password if user else DUMMY_HASH
+    if not password_hash.verify(password, hashed) or user is None:
+        login_limiter.failed(address, username)
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Wrong username or password",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+    login_limiter.succeeded(address, username)
+    return user
+
+
+CurrentUser = Annotated[User, Depends(get_current_user)]
+
+
+def get_admin_user(user: CurrentUser) -> User:
+    """Like CurrentUser, but replies 403 Forbidden unless the user is an admin."""
+    if not user.is_admin:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Only admins can do that")
+    return user
+
+
+AdminUser = Annotated[User, Depends(get_admin_user)]
+
+
+# --- Endpoints --------------------------------------------------------------
+
+router = APIRouter(prefix="/auth", tags=["auth"])
+
+
+@router.post("/register", response_model=UserPublic, status_code=status.HTTP_201_CREATED)
+def register(payload: UserCreate, session: SessionDep):
+    """Create an account. Returns 409 Conflict if the username is taken."""
+    existing = session.exec(select(User).where(User.username == payload.username)).first()
+    if existing is not None:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="That username is taken")
+
+    is_first_user = session.exec(select(User)).first() is None
+    user = User(username=payload.username, hashed_password=password_hash.hash(payload.password))
+    session.add(user)
+    session.commit()
+    session.refresh(user)
+
+    # To-dos made before accounts existed have no owner. Give them to the
+    # first person who registers, so they aren't lost.
+    if is_first_user:
+        session.exec(update(Todo).where(Todo.user_id.is_(None)).values(user_id=user.id))
+        session.commit()
+    return user
+
+
+@router.post("/token", response_model=Token)
+def login(form: Annotated[OAuth2PasswordRequestForm, Depends()], session: SessionDep, request: Request):
+    """Log in with a username and password (sent as form fields, which is
+    what the OAuth2 standard and the /docs Authorize button use)."""
+    user = authenticate(session, request, form.username, form.password)
+    return Token(access_token=create_access_token(user))
+
+
+@router.post("/delete-account", status_code=status.HTTP_204_NO_CONTENT)
+def delete_account(payload: AccountDeletion, session: SessionDep, request: Request):
+    """Permanently delete an account and everything it owns: all its to-dos
+    (and so all its pins, public ones included) and its notices. Needs the
+    account's username and password. Can't be undone."""
+    user = authenticate(session, request, payload.username, payload.password)
+    session.exec(delete(Todo).where(Todo.user_id == user.id))
+    session.exec(delete(Notice).where(Notice.user_id == user.id))
+    session.delete(user)
+    session.commit()
+
+
+@router.get("/me", response_model=Me)
+def read_me(user: CurrentUser):
+    """Who am I logged in as, am I an admin, and am I banned from public pins?"""
+    return user

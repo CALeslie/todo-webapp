@@ -1,0 +1,6 @@
+# Exact versions this project is tested with (Python 3.10+). To upgrade: change a version here, reinstall, and run `pytest`.
+fastapi[standard]==0.162.5
+sqlmodel==0.0.49
+pytest==9.2.0
+pyjwt==2.15.1
+pwdlib[argon2]==0.3.1

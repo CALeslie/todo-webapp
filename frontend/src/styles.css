@@ -1,0 +1,276 @@
+/* Styles for the to-do page (index.html). */
+
+/* "Blue hour" palette: the deep blue-violet sky just after the sun has set. */
+:root {
+  color-scheme: dark;
+  --bg: rgba(255, 255, 255, .035);       /* tint for group header rows */
+  --card: rgba(22, 20, 58, .38);         /* see-through glass panels over the sky */
+  --field: rgba(10, 10, 40, .35);        /* inputs and plain buttons */
+  --text: #ece9fa; --muted: #a8a2cc;
+  --border: rgba(255, 255, 255, .06);    /* only for faint dividers between rows */
+  --accent: #6a5af0;                     /* filled buttons (white text on it) */
+  --accent-text: #b9aeff;                /* links, focus rings */
+  --done: #7fdcb0; --danger: #ff8fa3;
+  --glow: 150, 132, 255;                 /* r, g, b of the hover pulse */
+  --hoverglow: 255, 255, 255, 0.25;
+}
+* { box-sizing: border-box; }
+/* The sky goes on <html>, not <body>: the <html> background paints the
+   whole browser window, so it never stops short if anything is wider or
+   taller than the body. Top of the sky is nearly night; it warms to
+   violet, then a last dusky rose glow along the horizon at the bottom. */
+html {
+  min-height: 100%;
+  background-color: #0a0d2b;
+  background-image:
+    radial-gradient(ellipse 130% 55% at 50% 112%, rgba(214, 112, 160, .32), transparent 62%),
+    radial-gradient(ellipse 80% 50% at 85% 0%, rgba(40, 70, 170, .25), transparent 70%),
+    linear-gradient(180deg, #060924 0%, #0f1745 30%, #24205c 58%, #3d2a6c 82%, #5a3473 100%);
+  background-attachment: fixed;
+}
+body {
+  margin: 0; padding: 2rem 1rem; min-height: 100vh; color: var(--text);
+  font: 15px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif;
+  overflow-wrap: anywhere; /* long words and links wrap instead of widening the page */
+}
+main { max-width: 820px; margin: 0 auto; }
+header { display: flex; align-items: baseline; justify-content: space-between; gap: 1rem; flex-wrap: wrap; }
+h1 { margin: 0 0 1rem; font-size: 1.6rem; }
+.count { color: var(--muted); font-size: .9rem; }
+
+button, input {
+  font: inherit; padding: .4rem .7rem; border-radius: 6px;
+  border: 1px solid var(--border); background: var(--field); color: var(--text);
+}
+input::placeholder { color: var(--muted); opacity: .8; }
+button { cursor: pointer; white-space: nowrap; transition: border-color .2s, background-color .2s; }
+button:hover { border-color: rgba(var(--glow), .6); }
+button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+button.danger { color: var(--danger); }
+button.small { padding: .2rem .55rem; font-size: .85rem; }
+button[aria-pressed="true"] { background: var(--accent); border-color: var(--accent); color: #fff; }
+input:focus, button:focus-visible { outline: 2px solid var(--accent-text); outline-offset: 1px; }
+
+/* Panels: frosted glass over the sky */
+.new-todo, table, .auth, .map-panel {
+  background: var(--card); border: 1px solid var(--border);
+  backdrop-filter: blur(16px) saturate(140%); -webkit-backdrop-filter: blur(16px) saturate(140%);
+  box-shadow: 4px 4px 4px rgba(0, 0, 0, .3);
+  transition: border-color .3s, box-shadow .5s ease;
+}
+.new-todo {
+  display: flex; gap: .5rem; flex-wrap: wrap; margin-bottom: 1rem; padding: .8rem;
+  border-radius: 10px;
+}
+.new-todo input[name="title"] { flex: 1 1 150px; }
+.new-todo input[name="description"] { flex: 2 1 170px; }
+.due-field { display: flex; align-items: center; gap: .4rem; color: var(--muted); font-size: .85rem; }
+
+/* Due dates and the public/private switch inside a row */
+.title-line { display: flex; align-items: center; flex-wrap: wrap; gap: .1rem; }
+.due { margin-top: .15rem; font-size: .8rem; color: var(--muted); }
+.due.overdue { color: var(--danger); }
+td.title input[type="datetime-local"] { margin-top: .35rem; font-size: .85rem; }
+.chip { margin-left: .4rem; padding: .05rem .5rem; border-radius: 999px; font-size: .75rem; }
+.chip.is-public { border-color: rgba(var(--glow), .7); color: var(--accent-text); }
+
+.toolbar { display: flex; gap: .5rem; margin-bottom: 1rem; flex-wrap: wrap; }
+#refresh { margin-left: auto; }
+.status-line { min-height: 1.5rem; margin: -.5rem 0 .5rem; font-size: .9rem; }
+.status-line.error { color: var(--danger); }
+
+table { width: 100%; border-collapse: separate; border-spacing: 0; border-radius: 10px; overflow: hidden; }
+th, td { text-align: left; padding: .55rem .7rem; border-bottom: 1px solid var(--border); vertical-align: middle; }
+th { font-size: .8rem; text-transform: uppercase; letter-spacing: .04em; color: var(--muted); }
+tr:last-child td { border-bottom: none; }
+td.check { width: 2.5rem; }
+td.check input { width: 1.1rem; height: 1.1rem; cursor: pointer; }
+td.grip { width: 2rem; padding-right: 0; }
+.handle { border: none; background: none; padding: .1rem .3rem; color: var(--muted);
+          cursor: grab; font-size: .95rem; line-height: 1; touch-action: none; }
+.handle:hover { color: var(--text); }
+.handle:disabled { visibility: hidden; }
+tr.dragging { opacity: .45; }
+tr.group td { padding: .35rem .8rem; font-size: .75rem; font-weight: 600; text-transform: uppercase;
+              letter-spacing: .05em; color: var(--muted); background: var(--bg); }
+td.desc { color: var(--muted); }
+td.actions { width: 1%; white-space: nowrap; text-align: right; }
+td.actions button + button { margin-left: .3rem; }
+td input[type="text"] { width: 100%; }
+tr.is-done .title { text-decoration: line-through; color: var(--muted); }
+
+/* --- To-do rows as cards ---------------------------------------------------
+   Each to-do is laid out like a small card, on every screen size:
+     [grip] [tick] Title, [map pin], Public, due date      Pin  Edit  Delete
+          Description
+   Phones move the buttons under the description (see below). */
+table thead { display: none; }
+table, tbody, tr.group, tr.group td { display: block; }
+tr[data-id], tbody > tr:not(.group) {
+  display: grid;
+  grid-template-columns: auto auto minmax(0, 1fr) auto;
+  grid-template-areas: "grip check title actions" ". . desc actions";
+  align-items: start;
+  column-gap: .2rem;
+  padding: .55rem .5rem;
+  border-bottom: 1px solid var(--border);
+}
+tbody:last-child > tr:last-child { border-bottom: none; }
+tr[data-id] td, tbody > tr:not(.group) td { border-bottom: none; padding: .2rem .35rem; }
+td.grip { grid-area: grip; width: auto; }
+td.check { grid-area: check; width: auto; }
+td.title { grid-area: title; }
+td.desc { grid-area: desc; }
+td.desc.empty { display: none; }
+td.actions { grid-area: actions; width: auto; align-self: center; }
+td.title .title-line { gap: .1rem .2rem; }
+td.title .chip { margin-left: .2rem; }
+.message { padding: 2rem; text-align: center; color: var(--muted); }
+.user { display: flex; align-items: center; gap: .6rem; color: var(--muted); font-size: .9rem; }
+.user strong { color: var(--text); }
+.count { margin-right: .4rem; }
+
+/* Login / register card */
+.auth { max-width: 360px; margin: 3rem auto; padding: 1.5rem; border-radius: 12px; }
+.auth h1 { margin-bottom: .25rem; }
+.auth p.hint { margin: 0 0 1.2rem; color: var(--muted); font-size: .9rem; }
+.auth label { display: block; font-size: .85rem; color: var(--muted); margin-bottom: .9rem; }
+.auth label input { display: block; width: 100%; margin-top: .25rem; }
+.auth button[type="submit"] { width: 100%; margin-top: .3rem; }
+.auth .switch { margin-top: 1rem; text-align: center; font-size: .9rem; color: var(--muted); }
+.link { background: none; border: none; padding: 0; color: var(--accent-text); cursor: pointer; text-decoration: underline; }
+[hidden] { display: none !important; }
+
+/* --- Phones -------------------------------------------------------------
+   The buttons move under the description:
+     [grip] [tick] Title, [map pin], Private, due date
+          Description
+          Pin  Edit  Delete                                            */
+@media (max-width: 640px) {
+  body { padding: 1.2rem .75rem; }
+  h1 { font-size: 1.4rem; }
+  .new-todo input[name="title"], .new-todo input[name="description"] { flex-basis: 100%; }
+  .due-field { flex: 1 1 auto; }
+  .due-field input { flex: 1; min-width: 0; }
+
+  tr[data-id], tbody > tr:not(.group) {
+    grid-template-columns: auto auto minmax(0, 1fr);
+    grid-template-areas: "grip check title" ". . desc" ". . actions";
+    padding: .45rem .3rem;
+  }
+  td.actions { align-self: start; white-space: normal; text-align: left; }
+  td.actions button { margin: .15rem .3rem .15rem 0; }
+  td.actions button + button { margin-left: 0; }
+  .map-panel #map { height: 320px; }
+  .map-legend { gap: .3rem 1rem; }
+}
+
+/* Popups (notices and the admin's "remove pin" form) */
+dialog {
+  width: min(440px, calc(100vw - 2rem)); padding: 1.4rem; border-radius: 12px;
+  background: rgba(28, 24, 70, .72); color: var(--text); border: none;
+  backdrop-filter: blur(18px) saturate(140%); -webkit-backdrop-filter: blur(18px) saturate(140%);
+  box-shadow: 0 20px 60px rgba(0, 0, 0, .55), 0 0 30px rgba(var(--glow), .2);
+}
+dialog::backdrop { background: rgba(4, 5, 22, .65); backdrop-filter: blur(3px); }
+dialog h2 { margin: 0 0 .6rem; font-size: 1.15rem; }
+dialog p { margin: .5rem 0; }
+dialog .quote { padding: .6rem .8rem; border-left: 3px solid var(--accent-text); background: var(--field);
+                border-radius: 0 6px 6px 0; white-space: pre-wrap; }
+dialog .ban { color: var(--danger); }
+dialog .muted { color: var(--muted); font-size: .85rem; }
+dialog label { display: block; margin: .8rem 0 .3rem; font-size: .85rem; color: var(--muted); }
+.auth .delete-link { margin-top: 1.4rem; padding-top: .9rem; border-top: 1px solid var(--border);
+                     text-align: center; font-size: .8rem; }
+.auth .delete-link .link { color: var(--muted); }
+.auth .delete-link .link:hover { color: var(--danger); }
+.auth p.hint.notice-ok { color: var(--done); }
+dialog .status-line { margin: .5rem 0 0; min-height: 1.3rem; }
+dialog .warning { padding: .6rem .8rem; border-radius: 6px; background: rgba(255, 143, 163, .1);
+                  border: 1px solid rgba(255, 143, 163, .35); }
+dialog input[type="text"], dialog input[type="password"],
+dialog textarea, dialog select { width: 100%; font: inherit; padding: .45rem .6rem; border-radius: 6px;
+                                 border: 1px solid var(--border); background: var(--field); color: var(--text); }
+dialog textarea { min-height: 5rem; resize: vertical; }
+dialog .buttons { display: flex; justify-content: flex-end; gap: .5rem; margin-top: 1.1rem; }
+button.danger-fill { background: #c2415a; border-color: #c2415a; color: #fff; }
+.badge { padding: .05rem .5rem; border-radius: 999px; font-size: .72rem; font-weight: 600;
+         background: rgba(var(--glow), .25); color: var(--accent-text); border: 1px solid rgba(var(--glow), .5); }
+.chip:disabled { opacity: .55; cursor: not-allowed; }
+.info-admin { margin-top: .5rem; }
+
+/* Map */
+.map-panel { margin-top: 1.25rem; padding: .8rem; border-radius: 10px; }
+.map-head { display: flex; align-items: center; gap: .8rem; margin-bottom: .6rem; }
+.map-head h2 { margin: 0; font-size: 1.05rem; }
+.map-hint { flex: 1; color: var(--muted); font-size: .9rem; }
+#map { height: 400px; width: 100%; border-radius: 8px; overflow: hidden; background: var(--field); }
+/* Dim the bright street map a little so it sits better on the dusk page. */
+#map .leaflet-tile-pane { filter: brightness(.88) saturate(.9); }
+.map-panel.pinning { border-color: var(--accent-text); }
+.map-panel.pinning .leaflet-container { cursor: crosshair; }
+.leaflet-marker-icon.is-done { filter: hue-rotate(250deg) saturate(.8); } /* blue pin -> green */
+.map-panel.pinning .map-hint { color: var(--accent-text); font-weight: 600; }
+#map-message { padding: 1.5rem 1rem; }
+#map-message code { color: var(--text); background: var(--field); padding: .1rem .35rem; border-radius: 4px; }
+.locate { border: none; background: none; padding: 0 .25rem; margin-left: .3rem; cursor: pointer; font-size: .9rem;
+          color: #ff8a65; } /* a warm map-pin red, like the emoji it replaced */
+.locate:hover { color: #ffab91; }
+.info-title { font-weight: 600; color: #1d1838; }
+.info-desc { color: #4a4566; margin-top: .2rem; }
+.info-meta { color: #6a6585; margin-top: .35rem; font-size: .8rem; }
+.leaflet-marker-icon.is-others { filter: hue-rotate(175deg) saturate(1.3); } /* blue pin -> orange */
+.map-legend { display: flex; flex-wrap: wrap; gap: 1.1rem; margin-top: .6rem; font-size: .8rem; color: var(--muted); }
+.map-legend .dot { display: inline-block; width: .7rem; height: .7rem; border-radius: 50%; margin-right: .35rem; vertical-align: -1px; }
+.dot.mine { background: #2f84cc; } .dot.done { background: #3a9b4f; } .dot.others { background: #e0782f; }
+
+/* --- Hover pulses ---------------------------------------------------------
+   Buttons throb with a ring of light; panels flash a soft glow; to-do rows
+   shimmer. Each plays once when the mouse moves onto it, and again the
+   next time the mouse comes back. */
+@keyframes pulse-ring {
+  0%   { box-shadow: 0 0 0 0 rgba(var(--glow), .55); transform: scale(1); }
+  40%  { transform: scale(1.05); }
+  70%  { box-shadow: 0 0 0 4px rgba(var(--glow), 0); }
+  100% { box-shadow: 0 0 0 0 rgba(var(--glow), 0); transform: scale(1); }
+}
+@keyframes pulse-scale {
+  0%, 100% { transform: scale(1); }
+  50%      { transform: scale(1.22); }
+}
+@keyframes pulse-glow {
+  0%        { box-shadow: 4px 4px 4px rgba(0, 0, 0, .3); }
+  100%      { box-shadow: 4px 4px 4px rgba(var(--hoverglow)); }
+}
+@keyframes pulse-row {
+  0%        { background-color: rgba(var(--glow), .16); }
+  100%      { background-color: rgba(var(--glow), .05); }
+}
+
+button:not(.link, .handle, .locate):hover:not(:disabled) { animation: pulse-ring .5s ease-out; }
+.handle:hover, td.check input:hover, .link:hover, .locate:hover { animation: pulse-scale .5s ease-in-out; }
+.new-todo:hover, table:hover, .auth:hover, .map-panel:hover {
+  border-color: rgba(var(--glow), .45);
+  box-shadow: 0px 0px 16px rgba(var(--hoverglow));
+}
+/* After the pulse, the row keeps a faint highlight while the mouse is on it.
+   It goes on the whole row: rows are cards with gaps between their cells. */
+tr[data-id]:hover { background-color: rgba(var(--glow), .05); animation: pulse-row .9s ease-in-out; }
+
+/* People who turn off animations in their system settings get a steady
+   highlight instead of a pulse. */
+@media (prefers-reduced-motion: reduce) {
+  *, *:hover { animation: none !important; }
+  button:not(.link, .handle, .locate):hover:not(:disabled) { box-shadow: 0 0 0 3px rgba(var(--glow), .35); }
+  .new-todo:hover, table:hover, .auth:hover, .map-panel:hover { box-shadow: 0 0 22px rgba(var(--glow), .3); }
+  tr[data-id]:hover { background-color: rgba(var(--glow), .1); }
+}
+
+/* --- Glass -----------------------------------------------------------------
+   No outlines around boxes: panels, fields and buttons are told apart by
+   their see-through fill instead. (Keyboard focus still shows a ring.) */
+button, input, textarea, select, .new-todo, table, .auth, .map-panel, .badge, dialog .warning {
+  border-color: transparent !important;
+}
+.chip.is-public { background: rgba(var(--glow), .28); }
+.map-panel.pinning { box-shadow: 0 0 0 2px rgba(var(--glow), .55), 0 10px 30px rgba(0, 0, 0, .3); }
