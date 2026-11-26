@@ -2,7 +2,7 @@
 
 How it works:
 1. A user registers with a username and password. We store a *hash* of the
-   password (argon2), never the password itself.
+   password (PBKDF2, see passwords.py), never the password itself.
 2. To log in, the client sends the username and password to /auth/token and
    gets back an "access token": a JWT, which is a signed string saying
    "this is user 7, valid until <time>".
@@ -23,9 +23,9 @@ from typing import Annotated
 import jwt
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from fastapi.security import OAuth2PasswordBearer, OAuth2PasswordRequestForm
-from pwdlib import PasswordHash
 from sqlmodel import Session, delete, select, update
 
+from src import passwords
 from src.database import SessionDep
 from src.models import AccountDeletion, Me, Notice, Todo, Token, User, UserCreate, UserPublic
 from src.ratelimit import login_limiter
@@ -49,11 +49,6 @@ def load_secret_key() -> str:
 
 
 SECRET_KEY = load_secret_key()
-
-password_hash = PasswordHash.recommended()
-# Used to spend the same time checking a password when the username doesn't
-# exist, so attackers can't tell real usernames apart by response time.
-DUMMY_HASH = password_hash.hash("not-a-real-password")
 
 # Tells FastAPI (and the /docs "Authorize" button) where to log in.
 oauth2_scheme = OAuth2PasswordBearer(tokenUrl="auth/token")
@@ -87,14 +82,15 @@ def get_current_user(token: Annotated[str, Depends(oauth2_scheme)], session: Ses
     return user
 
 
-def authenticate(session: Session, request: Request, username: str, password: str) -> User:
+async def authenticate(session: Session, request: Request, username: str, password: str) -> User:
     """Check a username and password. Returns the user, or replies 401.
-    Replies 429 instead after too many recent failures (see src/ratelimit.py)."""
+    Replies 429 instead after too many recent failures (see src/ratelimit.py).
+    A user whose hash uses an older scheme gets a new one (see passwords.py)."""
     address = request.client.host if request.client else "unknown"
     login_limiter.check(address, username)
     user = session.exec(select(User).where(User.username == username)).first()
-    hashed = user.hashed_password if user else DUMMY_HASH
-    if not password_hash.verify(password, hashed) or user is None:
+    hashed = user.hashed_password if user else passwords.DUMMY_HASH
+    if not await passwords.verify_password(password, hashed) or user is None:
         login_limiter.failed(address, username)
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
@@ -102,6 +98,11 @@ def authenticate(session: Session, request: Request, username: str, password: st
             headers={"WWW-Authenticate": "Bearer"},
         )
     login_limiter.succeeded(address, username)
+    if passwords.needs_rehash(user.hashed_password):
+        user.hashed_password = await passwords.hash_password(password)
+        session.add(user)
+        session.commit()
+        session.refresh(user)
     return user
 
 
@@ -124,14 +125,14 @@ router = APIRouter(prefix="/auth", tags=["auth"])
 
 
 @router.post("/register", response_model=UserPublic, status_code=status.HTTP_201_CREATED)
-def register(payload: UserCreate, session: SessionDep):
+async def register(payload: UserCreate, session: SessionDep):
     """Create an account. Returns 409 Conflict if the username is taken."""
     existing = session.exec(select(User).where(User.username == payload.username)).first()
     if existing is not None:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="That username is taken")
 
     is_first_user = session.exec(select(User)).first() is None
-    user = User(username=payload.username, hashed_password=password_hash.hash(payload.password))
+    user = User(username=payload.username, hashed_password=await passwords.hash_password(payload.password))
     session.add(user)
     session.commit()
     session.refresh(user)
@@ -145,19 +146,19 @@ def register(payload: UserCreate, session: SessionDep):
 
 
 @router.post("/token", response_model=Token)
-def login(form: Annotated[OAuth2PasswordRequestForm, Depends()], session: SessionDep, request: Request):
+async def login(form: Annotated[OAuth2PasswordRequestForm, Depends()], session: SessionDep, request: Request):
     """Log in with a username and password (sent as form fields, which is
     what the OAuth2 standard and the /docs Authorize button use)."""
-    user = authenticate(session, request, form.username, form.password)
+    user = await authenticate(session, request, form.username, form.password)
     return Token(access_token=create_access_token(user))
 
 
 @router.post("/delete-account", status_code=status.HTTP_204_NO_CONTENT)
-def delete_account(payload: AccountDeletion, session: SessionDep, request: Request):
+async def delete_account(payload: AccountDeletion, session: SessionDep, request: Request):
     """Permanently delete an account and everything it owns: all its to-dos
     (and so all its pins, public ones included) and its notices. Needs the
     account's username and password. Can't be undone."""
-    user = authenticate(session, request, payload.username, payload.password)
+    user = await authenticate(session, request, payload.username, payload.password)
     session.exec(delete(Todo).where(Todo.user_id == user.id))
     session.exec(delete(Notice).where(Notice.user_id == user.id))
     session.delete(user)

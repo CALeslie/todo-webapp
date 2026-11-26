@@ -10,6 +10,7 @@ todo-webapp/
 ├── src/
 │   ├── main.py      # the FastAPI app and the to-do endpoints
 │   ├── auth.py      # user accounts, passwords and login tokens
+│   ├── passwords.py # password hashing (PBKDF2 via WebCrypto)
 │   ├── moderation.py  # admins removing public pins, notices, bans
 │   ├── ratelimit.py   # slows down password guessing
 │   ├── make_admin.py  # command to make a user an admin
@@ -30,7 +31,9 @@ todo-webapp/
 │       ├── styles.css   # how it looks
 │       └── components/  # AuthView, TodoApp, TodoTable, MapPanel, dialogs
 ├── tests/
-│   └── test_todos.py
+│   ├── conftest.py      # the in-memory test database
+│   ├── test_todos.py
+│   └── test_passwords.py
 ├── requirements.txt
 ├── todos.db         # created the first time you run the server
 └── README.md
@@ -107,7 +110,8 @@ Every to-do belongs to a user, and each user only sees and changes their own.
 Someone else's to-do returns 404, the same as one that doesn't exist.
 
 1. `POST /auth/register` with a username and password creates an account. Only
-   a hash of the password is stored (argon2), never the password itself.
+   a hash of the password is stored, never the password itself (see
+   "Password hashing" below).
 2. `POST /auth/token` with the same username and password (as form fields)
    returns an **access token**: a signed JWT that says which user you are and
    expires after a day.
@@ -120,6 +124,21 @@ to choose one; otherwise the app makes a random one and saves it in
 
 To-dos created before accounts existed are given to the **first** user who
 registers.
+
+### Password hashing
+
+Passwords are hashed with **PBKDF2-SHA256** (100,000 rounds, a random salt
+per password) in [src/passwords.py](src/passwords.py). On Cloudflare Workers
+the work is done by the runtime's WebCrypto API (`crypto.subtle`); everywhere
+else Python's `hashlib` does the same calculation, so a hash made in one place
+can be checked in the other. 100,000 rounds is the most Cloudflare's WebCrypto
+allows. It's weaker against guessing than argon2, which WebCrypto doesn't
+offer, so long passwords matter more.
+
+Accounts created before this change have argon2 hashes. They can still log in
+if the `pwdlib[argon2]` package is installed (`pip install "pwdlib[argon2]"`),
+and their hash is switched to PBKDF2 on that login. Without it (on Workers,
+for one), those accounts can't log in until they're registered again.
 
 ### Limits on password guessing
 
