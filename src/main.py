@@ -1,8 +1,8 @@
 """A beginner-friendly to-do API.
 
 Run it with:   fastapi dev src/main.py
-Then open:     http://127.0.0.1:8000/docs   (interactive API docs)
-          or:  http://127.0.0.1:8000/ui     (simple page to view and edit your to-dos)
+Then open:     http://127.0.0.1:8000        (simple page to view and edit your to-dos)
+          or:  http://127.0.0.1:8000/docs   (interactive API docs)
 
 To-dos are stored in a SQLite database file (todos.db), so they are kept
 when the server restarts. Every to-do belongs to a user, and you only ever
@@ -17,7 +17,7 @@ from typing import Annotated
 from fastapi import FastAPI, HTTPException, Query, Request, status
 from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from sqlmodel import Session, func, select
 
@@ -87,12 +87,6 @@ class PageStaticFiles(StaticFiles):
         return response
 
 
-# Serve the web page at http://127.0.0.1:8000/ui. It's a React app whose
-# source is in frontend/; `npm run build` there writes the finished files here.
-STATIC_DIR = Path(__file__).parent / "static"
-app.mount("/ui", PageStaticFiles(directory=STATIC_DIR, html=True), name="ui")
-
-
 def get_todo_or_404(session: Session, todo_id: int, user: User) -> Todo:
     """Fetch one of the user's to-dos. Someone else's to-do gets the same 404
     as a missing one, so users can't even tell which ids exist."""
@@ -130,10 +124,18 @@ def check_location(todo: TodoCreate | Todo, user: User) -> None:
 # --- Endpoints --------------------------------------------------------------
 
 
-@app.get("/")
-def root():
+@app.get("/health")
+def health():
     """A simple health check."""
-    return {"status": "ok", "docs": "/docs", "ui": "/ui"}
+    return {"status": "ok", "docs": "/docs", "ui": "/"}
+
+
+@app.get("/ui", include_in_schema=False)
+@app.get("/ui/", include_in_schema=False)
+def old_ui_address():
+    """The page used to live at /ui. Send old links and bookmarks to /.
+    307 is a temporary redirect, so browsers don't remember it for good."""
+    return RedirectResponse("/", status_code=status.HTTP_307_TEMPORARY_REDIRECT)
 
 
 @app.get("/todos", response_model=list[TodoPublic], tags=["todos"])
@@ -256,3 +258,13 @@ def delete_todo(todo_id: int, session: SessionDep, user: CurrentUser):
     todo = get_todo_or_404(session, todo_id, user)
     session.delete(todo)
     session.commit()
+
+
+# --- The web page -------------------------------------------------------------
+
+# Serve the web page at http://127.0.0.1:8000/. It's a React app whose source
+# is in frontend/; `npm run build` there writes the finished files here.
+# This has to come last: routes are tried in order, and this one answers
+# every path, so anything after it (an endpoint, say) would never be reached.
+STATIC_DIR = Path(__file__).parent / "static"
+app.mount("/", PageStaticFiles(directory=STATIC_DIR, html=True), name="page")

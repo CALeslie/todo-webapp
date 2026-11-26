@@ -16,7 +16,7 @@ todo-webapp/
 │   ├── make_admin.py  # command to make a user an admin
 │   ├── models.py    # SQLModel models (the shape of the data + the tables)
 │   ├── database.py  # database connection and session dependency
-│   └── static/      # the built web page served at /ui (made by `npm run build`)
+│   └── static/      # the built web page served at / (made by `npm run build`)
 ├── frontend/        # the web page's source: a React app built with Vite
 │   ├── package.json
 │   ├── vite.config.js   # builds into src/static; dev server proxies the API
@@ -66,9 +66,9 @@ fastapi dev src/main.py
 
 Then open:
 
-- <http://127.0.0.1:8000/ui> for the web page (see "The web page" below if
-  you change it). Create an account, then add,
-  edit, tick off and delete your to-dos.
+- <http://127.0.0.1:8000> for the web page (see "The web page" below if
+  you change it). Create an account, then add, edit, tick off and delete
+  your to-dos.
 - <http://127.0.0.1:8000/docs> to try every endpoint with "Try it out".
   Register with `POST /auth/register` first, then click **Authorize** at the
   top and log in, so the to-do endpoints know who you are.
@@ -91,9 +91,9 @@ terminal, the Vite dev server:
 npm run dev
 ```
 
-Open <http://localhost:5173/ui/>. Edits show up instantly, and API calls are
+Open <http://localhost:5173/>. Edits show up instantly, and API calls are
 passed through to the FastAPI server on port 8000. When you're done, build it
-so FastAPI serves the new version at <http://127.0.0.1:8000/ui>:
+so FastAPI serves the new version at <http://127.0.0.1:8000>:
 
 ```powershell
 npm run build
@@ -288,7 +288,8 @@ The tests use a separate in-memory database, so they never change
 
 | Method | Path              | What it does                          | Success code |
 |--------|-------------------|---------------------------------------|--------------|
-| GET    | `/`               | Health check                          | 200          |
+| GET    | `/`               | The web page                          | 200          |
+| GET    | `/health`         | Health check                          | 200          |
 | POST   | `/auth/register`  | Create an account                     | 201          |
 | POST   | `/auth/token`     | Log in, get an access token           | 200          |
 | GET    | `/auth/me`        | Who am I, am I an admin, am I banned? | 200          |

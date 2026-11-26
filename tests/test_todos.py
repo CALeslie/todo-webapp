@@ -32,10 +32,30 @@ def client(anon):
 # --- Accounts and login ---------------------------------------------------------
 
 
-def test_root(anon):
-    response = anon.get("/")
+def test_health(anon):
+    response = anon.get("/health")
     assert response.status_code == 200
     assert response.json()["status"] == "ok"
+
+
+def test_root_is_the_web_page(anon):
+    """Visiting the site's address on its own shows the web page."""
+    page = anon.get("/", follow_redirects=False)
+    assert page.status_code == 200
+    assert '<div id="root">' in page.text
+
+
+def test_old_ui_address_redirects_to_root(anon):
+    for old in ("/ui", "/ui/"):
+        response = anon.get(old, follow_redirects=False)
+        assert response.status_code == 307
+        assert response.headers["location"] == "/"
+
+
+def test_unknown_path_is_a_json_404(anon):
+    response = anon.get("/no-such-page")
+    assert response.status_code == 404
+    assert response.json() == {"detail": "Not Found"}
 
 
 def test_register_and_me(anon):
@@ -605,11 +625,11 @@ def test_blocks_expire():
 
 def test_page_caching_headers(anon):
     """The React page is re-checked on every visit; its hashed assets are cached for good."""
-    page = anon.get("/ui/")
+    page = anon.get("/")
     assert page.status_code == 200
     assert page.headers["cache-control"] == "no-cache"
-    asset = re.search(r'/ui/(assets/[\w.-]+\.js)', page.text).group(1)
-    response = anon.get(f"/ui/{asset}")
+    asset = re.search(r'"/(assets/[\w.-]+\.js)"', page.text).group(1)
+    response = anon.get(f"/{asset}")
     assert response.status_code == 200
     assert "immutable" in response.headers["cache-control"]
-    assert anon.get("/ui/tile-sw.js").headers["cache-control"] == "no-cache"
+    assert anon.get("/tile-sw.js").headers["cache-control"] == "no-cache"
