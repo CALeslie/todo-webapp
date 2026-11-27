@@ -1,0 +1,22 @@
+// Cloudflare Worker settings. Run the Worker on this computer with
+//     uv run pywrangler dev
+// and put it on Cloudflare with
+//     uv run pywrangler deploy
+{
+  "name": "todo-webapp",
+  "main": "src/main.py",
+  "compatibility_date": "2026-11-26",
+  "compatibility_flags": ["python_workers"],
+  "d1_databases": [
+    {
+      // The app reaches the database as env.DB (see src/database.py).
+      "binding": "DB",
+      "database_name": "todo-webapp",
+      // A placeholder until the database exists. Create it with
+      //     npx wrangler d1 create todo-webapp
+      // and paste the database_id it prints here.
+      "database_id": "00000000-0000-0000-0000-000000000000",
+      "migrations_dir": "migrations"
+    }
+  ]
+}

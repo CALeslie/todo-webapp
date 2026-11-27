@@ -7,3 +7,7 @@ venv/
 *.db
 .secret_key
 frontend/node_modules/
+.wrangler/
+.venv-workers/
+.venv-tools/
+python_modules/

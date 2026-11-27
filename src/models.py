@@ -1,7 +1,9 @@
 """Models describe the shape of the data.
 
-SQLModel classes are Pydantic models (for validating requests and building
-responses) and, with `table=True`, also database tables.
+SQLModel classes are Pydantic models: they check requests and shape
+responses. User, Todo and Notice are what a row of each table holds; the
+tables themselves are defined in migrations/, and src/database.py runs the
+queries. A row from the database becomes a model with Model.model_validate(row).
 """
 
 import math
@@ -45,8 +47,8 @@ def utc_now() -> datetime:
 # --- Users --------------------------------------------------------------------
 
 
-class User(SQLModel, table=True):
-    """The user table. We never store the password itself, only a hash of it.
+class User(SQLModel):
+    """A row of the user table. We never store the password itself, only a hash of it.
 
     is_admin: admins can delete anyone's public pins. Make someone an admin
     with `python -m src.make_admin <username>`.
@@ -54,8 +56,8 @@ class User(SQLModel, table=True):
     public until then (an admin can set it when deleting one of their pins).
     """
 
-    id: int | None = Field(default=None, primary_key=True)
-    username: str = Field(unique=True, index=True, max_length=50)
+    id: int | None = None  # None until the database assigns one
+    username: str = Field(max_length=50)
     hashed_password: str
     is_admin: bool = False
     public_ban_until: datetime | None = None
@@ -135,15 +137,15 @@ class TodoBase(SQLModel):
     _finite_location = field_validator("latitude", "longitude")(finite)
 
 
-class Todo(TodoBase, table=True):
-    """The database table. The id is None until the database assigns one.
+class Todo(TodoBase):
+    """A row of the todo table. The id is None until the database assigns one.
 
     user_id links each to-do to the user who owns it (a "foreign key").
     position is where it sits in its owner's list: smaller numbers come first.
     """
 
-    id: int | None = Field(default=None, primary_key=True)
-    user_id: int | None = Field(default=None, foreign_key="user.id", index=True)
+    id: int | None = None
+    user_id: int | None = None
     position: int = 0
 
 
@@ -216,12 +218,12 @@ class PinRemoval(SQLModel):
     ban_days: int | None = Field(default=None, ge=1, le=3650, schema_extra={"examples": [7]})
 
 
-class Notice(SQLModel, table=True):
-    """A message for a user, shown as a popup the next time they open the site.
+class Notice(SQLModel):
+    """A row of the notice table: a message for a user, shown as a popup the next time they open the site.
     Made when an admin deletes one of their public pins."""
 
-    id: int | None = Field(default=None, primary_key=True)
-    user_id: int = Field(foreign_key="user.id", index=True)  # who it's for
+    id: int | None = None
+    user_id: int                   # who it's for
     pin_title: str                 # the deleted to-do's title, so they know which one
     reason: str
     ban_until: datetime | None = None

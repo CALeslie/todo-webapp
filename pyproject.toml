@@ -1,4 +1,21 @@
+# The packages the Cloudflare Worker needs. `pywrangler` reads this list and
+# bundles them into the Worker. For running locally, `requirements-local.txt` pins
+# exact versions and is what `pip install -r requirements-local.txt` uses.
+[project]
+name = "todo-webapp"
+version = "0.5.0"
+requires-python = ">=3.10"
+dependencies = ["fastapi", "sqlmodel", "pyjwt"]
+
+[dependency-groups]
+# Cloudflare's tools for running and deploying the Worker (used through `uv`).
+# They need Python 3.12 or newer; the app itself still runs on 3.10 locally.
+dev = [
+    "workers-py; python_version >= '3.12'",
+    "workers-runtime-sdk; python_version >= '3.12'",
+]
+
 [tool.pytest.ini_options]
-# Lets tests do `from app import main` when you run `pytest` from this folder.
+# Lets tests do `from src import main` when you run `pytest` from this folder.
 pythonpath = ["."]
 testpaths = ["tests"]

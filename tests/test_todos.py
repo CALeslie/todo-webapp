@@ -9,8 +9,8 @@ import re
 
 import pytest
 
-from src.database import get_session
 from src.main import app
+from tests.conftest import run_db
 from src.ratelimit import login_limiter
 
 
@@ -352,15 +352,13 @@ def test_cannot_make_someone_elses_todo_public(anon):
 
 
 @pytest.fixture
-def mod(anon):
+def mod(anon, db):
     """Three users: admin "ada", and "alice" and "bob" who post public pins.
     Returns (client, headers by name)."""
     from src.make_admin import set_admin
 
     users = {name: login_headers(anon, name) for name in ["ada", "alice", "bob"]}
-    session = next(app.dependency_overrides[get_session]())
-    assert set_admin(session, "ada", True)
-    session.close()
+    assert run_db(set_admin(db, "ada", True))
     return anon, users
 
 
@@ -376,11 +374,10 @@ def test_me_says_who_is_admin(mod):
     assert me["is_admin"] is False and me["public_ban_until"] is None
 
 
-def test_make_admin_reports_unknown_users(anon):
+def test_make_admin_reports_unknown_users(db):
     from src.make_admin import set_admin
 
-    session = next(app.dependency_overrides[get_session]())
-    assert set_admin(session, "nobody", True) is False
+    assert run_db(set_admin(db, "nobody", True)) is False
 
 
 def test_only_admins_can_remove_pins(mod):
@@ -460,24 +457,16 @@ def test_ban_blocks_public_pins_until_it_ends(mod):
     assert client.patch(f"/todos/{second}", json={"done": True}, headers=h["alice"]).status_code == 200
 
 
-def test_ban_ends(mod):
+def test_ban_ends(mod, db):
     from datetime import datetime, timedelta, timezone
-
-    from sqlmodel import select
-
-    from src.models import User
 
     client, h = mod
     pin_id = pin(client, h["alice"], "Park")
     client.request("DELETE", f"/admin/pins/{pin_id}", json={"reason": "x", "ban_days": 1}, headers=h["ada"])
 
     # Pretend the ban ended an hour ago.
-    session = next(app.dependency_overrides[get_session]())
-    alice = session.exec(select(User).where(User.username == "alice")).one()
-    alice.public_ban_until = datetime.now(timezone.utc) - timedelta(hours=1)
-    session.add(alice)
-    session.commit()
-    session.close()
+    an_hour_ago = datetime.now(timezone.utc) - timedelta(hours=1)
+    run_db(db.run("UPDATE user SET public_ban_until = ? WHERE username = 'alice'", an_hour_ago))
 
     assert client.post("/todos", json={"title": "Back", "latitude": 1, "longitude": 2, "is_public": True},
                        headers=h["alice"]).status_code == 201
@@ -490,7 +479,7 @@ def delete_account(client, username, password="password123"):
     return client.post("/auth/delete-account", json={"username": username, "password": password})
 
 
-def test_delete_account_wipes_everything_it_owns(mod):
+def test_delete_account_wipes_everything_it_owns(mod, db):
     client, h = mod
     pin(client, h["alice"], "Public park")                # public pin
     pin(client, h["alice"], "Home", public=False)         # private pin
@@ -501,15 +490,10 @@ def test_delete_account_wipes_everything_it_owns(mod):
 
     assert delete_account(client, "alice").status_code == 204
 
-    from sqlmodel import select
-
-    from src.models import Notice, Todo, User
-    session = next(app.dependency_overrides[get_session]())
-    assert session.exec(select(User).where(User.username == "alice")).first() is None
-    alice_left = session.exec(select(Todo).where(Todo.title.in_(["Public park", "Home", "Plain task"]))).all()
+    assert run_db(db.first("SELECT * FROM user WHERE username = 'alice'")) is None
+    alice_left = run_db(db.all("SELECT * FROM todo WHERE title IN ('Public park', 'Home', 'Plain task')"))
     assert alice_left == []
-    assert session.exec(select(Notice)).all() == []
-    session.close()
+    assert run_db(db.all("SELECT * FROM notice")) == []
 
     # Her public pin is gone from everyone's map; bob's things are untouched.
     assert [p["title"] for p in client.get("/pins/public", headers=h["bob"]).json()] == ["Bob's pin"]
@@ -633,3 +617,28 @@ def test_page_caching_headers(anon):
     assert response.status_code == 200
     assert "immutable" in response.headers["cache-control"]
     assert anon.get("/tile-sw.js").headers["cache-control"] == "no-cache"
+
+
+# --- Values going in and out of the database ---------------------------------------
+
+
+def test_booleans_are_json_booleans(client):
+    """SQLite stores true/false as 1/0; the API must still send true/false."""
+    todo_id = client.post("/todos", json={"title": "Check"}).json()["id"]
+    for body in (client.get(f"/todos/{todo_id}").json(), client.get("/todos").json()[0]):
+        assert body["done"] is False
+        assert body["is_public"] is False
+
+
+def test_sql_looking_title_is_stored_verbatim(client):
+    title = "'); DROP TABLE todo; --"
+    todo_id = client.post("/todos", json={"title": title}).json()["id"]
+    assert client.get(f"/todos/{todo_id}").json()["title"] == title
+    assert client.get("/todos").status_code == 200
+
+
+def test_removing_due_date_stores_null(client, db):
+    todo_id = client.post("/todos", json={"title": "Dated", "due_at": "2026-12-01T09:30:00Z"}).json()["id"]
+    assert client.patch(f"/todos/{todo_id}", json={"due_at": None}).status_code == 200
+    assert client.get(f"/todos/{todo_id}").json()["due_at"] is None
+    assert run_db(db.first("SELECT due_at FROM todo WHERE id = ?", todo_id)) == {"due_at": None}

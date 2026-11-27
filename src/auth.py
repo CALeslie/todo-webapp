@@ -23,11 +23,10 @@ from typing import Annotated
 import jwt
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from fastapi.security import OAuth2PasswordBearer, OAuth2PasswordRequestForm
-from sqlmodel import Session, delete, select, update
 
 from src import passwords
-from src.database import SessionDep
-from src.models import AccountDeletion, Me, Notice, Todo, Token, User, UserCreate, UserPublic
+from src.database import Database, DbDep
+from src.models import AccountDeletion, Me, Token, User, UserCreate, UserPublic
 from src.ratelimit import login_limiter
 
 ALGORITHM = "HS256"
@@ -62,7 +61,14 @@ def create_access_token(user: User) -> str:
     return jwt.encode(claims, SECRET_KEY, algorithm=ALGORITHM)
 
 
-def get_current_user(token: Annotated[str, Depends(oauth2_scheme)], session: SessionDep) -> User:
+async def get_user_by(db: Database, column: str, value) -> User | None:
+    """Load one user by "id" or "username", or None if there's no such user."""
+    assert column in ("id", "username")  # never paste anything else into SQL
+    row = await db.first(f"SELECT * FROM user WHERE {column} = ?", value)
+    return None if row is None else User.model_validate(row)
+
+
+async def get_current_user(token: Annotated[str, Depends(oauth2_scheme)], db: DbDep) -> User:
     """Turn the token from the Authorization header into a User, or reply 401."""
     unauthorized = HTTPException(
         status_code=status.HTTP_401_UNAUTHORIZED,
@@ -74,7 +80,7 @@ def get_current_user(token: Annotated[str, Depends(oauth2_scheme)], session: Ses
         user_id = int(payload["sub"])
     except (jwt.InvalidTokenError, KeyError, ValueError):
         raise unauthorized
-    user = session.get(User, user_id)
+    user = await get_user_by(db, "id", user_id)
     # No such user, or a different account now has that id (the old one was
     # deleted): either way, this token doesn't belong to anyone any more.
     if user is None or payload.get("salt") != user.token_salt:
@@ -82,13 +88,13 @@ def get_current_user(token: Annotated[str, Depends(oauth2_scheme)], session: Ses
     return user
 
 
-async def authenticate(session: Session, request: Request, username: str, password: str) -> User:
+async def authenticate(db: Database, request: Request, username: str, password: str) -> User:
     """Check a username and password. Returns the user, or replies 401.
     Replies 429 instead after too many recent failures (see src/ratelimit.py).
     A user whose hash uses an older scheme gets a new one (see passwords.py)."""
     address = request.client.host if request.client else "unknown"
     login_limiter.check(address, username)
-    user = session.exec(select(User).where(User.username == username)).first()
+    user = await get_user_by(db, "username", username)
     hashed = user.hashed_password if user else passwords.DUMMY_HASH
     if not await passwords.verify_password(password, hashed) or user is None:
         login_limiter.failed(address, username)
@@ -100,9 +106,7 @@ async def authenticate(session: Session, request: Request, username: str, passwo
     login_limiter.succeeded(address, username)
     if passwords.needs_rehash(user.hashed_password):
         user.hashed_password = await passwords.hash_password(password)
-        session.add(user)
-        session.commit()
-        session.refresh(user)
+        await db.run("UPDATE user SET hashed_password = ? WHERE id = ?", user.hashed_password, user.id)
     return user
 
 
@@ -125,44 +129,45 @@ router = APIRouter(prefix="/auth", tags=["auth"])
 
 
 @router.post("/register", response_model=UserPublic, status_code=status.HTTP_201_CREATED)
-async def register(payload: UserCreate, session: SessionDep):
+async def register(payload: UserCreate, db: DbDep):
     """Create an account. Returns 409 Conflict if the username is taken."""
-    existing = session.exec(select(User).where(User.username == payload.username)).first()
-    if existing is not None:
+    if await get_user_by(db, "username", payload.username) is not None:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="That username is taken")
 
-    is_first_user = session.exec(select(User)).first() is None
+    is_first_user = await db.first("SELECT id FROM user LIMIT 1") is None
     user = User(username=payload.username, hashed_password=await passwords.hash_password(payload.password))
-    session.add(user)
-    session.commit()
-    session.refresh(user)
+    user.id = await db.run(
+        "INSERT INTO user (username, hashed_password, is_admin, public_ban_until, token_salt) VALUES (?, ?, ?, ?, ?)",
+        user.username, user.hashed_password, user.is_admin, user.public_ban_until, user.token_salt,
+    )
 
     # To-dos made before accounts existed have no owner. Give them to the
-    # first person who registers, so they aren't lost.
+    # first person who registers, so they aren't lost. (A separate step,
+    # because it needs the new user's id.)
     if is_first_user:
-        session.exec(update(Todo).where(Todo.user_id.is_(None)).values(user_id=user.id))
-        session.commit()
+        await db.run("UPDATE todo SET user_id = ? WHERE user_id IS NULL", user.id)
     return user
 
 
 @router.post("/token", response_model=Token)
-async def login(form: Annotated[OAuth2PasswordRequestForm, Depends()], session: SessionDep, request: Request):
+async def login(form: Annotated[OAuth2PasswordRequestForm, Depends()], db: DbDep, request: Request):
     """Log in with a username and password (sent as form fields, which is
     what the OAuth2 standard and the /docs Authorize button use)."""
-    user = await authenticate(session, request, form.username, form.password)
+    user = await authenticate(db, request, form.username, form.password)
     return Token(access_token=create_access_token(user))
 
 
 @router.post("/delete-account", status_code=status.HTTP_204_NO_CONTENT)
-async def delete_account(payload: AccountDeletion, session: SessionDep, request: Request):
+async def delete_account(payload: AccountDeletion, db: DbDep, request: Request):
     """Permanently delete an account and everything it owns: all its to-dos
     (and so all its pins, public ones included) and its notices. Needs the
     account's username and password. Can't be undone."""
-    user = await authenticate(session, request, payload.username, payload.password)
-    session.exec(delete(Todo).where(Todo.user_id == user.id))
-    session.exec(delete(Notice).where(Notice.user_id == user.id))
-    session.delete(user)
-    session.commit()
+    user = await authenticate(db, request, payload.username, payload.password)
+    await db.batch([  # all or nothing
+        ("DELETE FROM todo WHERE user_id = ?", (user.id,)),
+        ("DELETE FROM notice WHERE user_id = ?", (user.id,)),
+        ("DELETE FROM user WHERE id = ?", (user.id,)),
+    ])
 
 
 @router.get("/me", response_model=Me)

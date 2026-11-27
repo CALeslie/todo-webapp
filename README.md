@@ -14,8 +14,8 @@ todo-webapp/
 │   ├── moderation.py  # admins removing public pins, notices, bans
 │   ├── ratelimit.py   # slows down password guessing
 │   ├── make_admin.py  # command to make a user an admin
-│   ├── models.py    # SQLModel models (the shape of the data + the tables)
-│   ├── database.py  # database connection and session dependency
+│   ├── models.py    # SQLModel models: the shape of requests, responses and rows
+│   ├── database.py  # SQLite locally, Cloudflare D1 on a Worker; runs migrations
 │   └── static/      # the built web page served at / (made by `npm run build`)
 ├── frontend/        # the web page's source: a React app built with Vite
 │   ├── package.json
@@ -30,11 +30,17 @@ todo-webapp/
 │       ├── format.js    # dates and small helpers
 │       ├── styles.css   # how it looks
 │       └── components/  # AuthView, TodoApp, TodoTable, MapPanel, dialogs
+├── migrations/      # the tables, as SQL (see "The database")
+│   └── 0001_initial.sql
 ├── tests/
 │   ├── conftest.py      # the in-memory test database
+│   ├── fake_d1.py       # a stand-in for D1, for testing
+│   ├── test_database.py
 │   ├── test_todos.py
 │   └── test_passwords.py
-├── requirements.txt
+├── requirements-local.txt  # exact package versions for running locally
+├── pyproject.toml   # test settings, and the Worker's package list
+├── wrangler.jsonc   # Cloudflare Worker settings: the D1 database
 ├── todos.db         # created the first time you run the server
 └── README.md
 ```
@@ -48,7 +54,7 @@ projects on your computer. From inside the `todo-webapp` folder:
 ```powershell
 python -m venv .venv
 .venv\Scripts\Activate.ps1
-pip install -r requirements.txt
+pip install -r requirements-local.txt
 ```
 
 If PowerShell blocks the activate script, run this once and try again:
@@ -56,7 +62,7 @@ If PowerShell blocks the activate script, run this once and try again:
 
 Activate it (the second line above) in each new terminal before running the
 server or the tests; your prompt shows `(.venv)` while it's active.
-`requirements.txt` pins the exact versions the project is tested with.
+`requirements-local.txt` pins the exact versions the project is tested with.
 
 ## Run the server
 
@@ -167,19 +173,58 @@ new account.
 
 ## The database
 
-To-dos are saved in `todos.db` in the `todo-webapp` folder, so they're kept
-when you restart the server. Always start the server from this folder, or it
-will create a new, empty `todos.db` wherever you are.
+The app uses SQLite. On your computer that's a file, `todos.db`; on
+Cloudflare it's [D1](https://developers.cloudflare.com/d1/), Cloudflare's
+database for Workers, which is SQLite underneath. The app sends both the same
+SQL through [src/database.py](src/database.py), which picks D1 when the
+request comes through a Worker and `todos.db` otherwise. Every query is plain
+SQL with `?` placeholders, so values are never pasted into the SQL itself.
+
+Locally, to-dos are saved in `todos.db` in the `todo-webapp` folder, so
+they're kept when you restart the server. Always start the server from this
+folder, or it will create a new, empty `todos.db` wherever you are.
 
 - **Start fresh:** stop the server and delete `todos.db`. A new, empty one is
-  created on the next start.
-- **After changing a table model** (adding a column, say), delete `todos.db`
-  too. The app creates missing tables at startup but doesn't change tables
-  that already exist. Real projects use migrations (Alembic) to change tables
-  without losing data.
+  created on the next request.
 - **Look inside:** open `todos.db` with a free viewer such as
-  [DB Browser for SQLite](https://sqlitebrowser.org/), or set `echo=True` in
-  `src/database.py` to print every SQL query the app runs.
+  [DB Browser for SQLite](https://sqlitebrowser.org/).
+
+### Tables and migrations
+
+The tables are defined in SQL files in [migrations/](migrations/), applied in
+name order. Locally the app applies any it hasn't yet the first time it opens
+`todos.db`; on Cloudflare you apply them with Wrangler. Both remember which
+files have run in a table called `d1_migrations`.
+
+To change a table (add a column, say), add a new numbered file such as
+`migrations/0002_add_tags.sql` with the SQL for the change, and never edit a
+file that has already been applied. Then:
+
+```powershell
+npx wrangler d1 migrations apply todo-webapp --remote
+```
+
+### Running on Cloudflare Workers
+
+[wrangler.jsonc](wrangler.jsonc) sets up the Worker and gives it the D1
+database as `env.DB`. Its `database_id` is a placeholder until you create the
+database:
+
+```powershell
+npx wrangler d1 create todo-webapp
+```
+
+Paste the id it prints into `wrangler.jsonc`, apply the migrations (above),
+and run the Worker on your computer with a local copy of D1 (this needs
+[uv](https://docs.astral.sh/uv/)):
+
+```powershell
+uv run pywrangler dev
+```
+
+Not everything works on a Worker yet: the login limits are kept in memory,
+`SECRET_KEY` must be set as a Worker secret, and the web page isn't served
+there (it answers 404).
 
 ## Due dates
 
@@ -227,8 +272,14 @@ registered first):
 python -m src.make_admin alice
 ```
 
-Add `--remove` to take it away again. An admin sees an **Admin** badge next to
-their name, and a **Delete pin** button in the popup of other people's
+Add `--remove` to take it away again. That changes your local `todos.db`; for
+the D1 database on Cloudflare, run:
+
+```powershell
+npx wrangler d1 execute todo-webapp --remote --command "UPDATE user SET is_admin = 1 WHERE username = 'alice'"
+```
+
+An admin sees an **Admin** badge next to their name, and a **Delete pin** button in the popup of other people's
 public pins. Deleting asks for a reason and, optionally, a ban (1 day to
 1 year). Then:
 
@@ -282,7 +333,9 @@ pytest
 ```
 
 The tests use a separate in-memory database, so they never change
-`todos.db`.
+`todos.db`. The D1 code is tested against a stand-in for D1
+([tests/fake_d1.py](tests/fake_d1.py)); `uv run pywrangler dev` is how to try
+the real thing.
 
 ## Endpoints
 

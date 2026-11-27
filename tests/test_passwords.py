@@ -3,12 +3,9 @@
 import asyncio
 
 import pytest
-from sqlmodel import Session, select
 
 from src import passwords
-from src.database import get_session
-from src.main import app
-from src.models import User
+from tests.conftest import run_db
 
 
 def run(coroutine):
@@ -49,22 +46,23 @@ def test_needs_rehash():
     assert passwords.needs_rehash("$argon2id$v=19$m=65536,t=3,p=4$abc$def")
 
 
-def test_old_argon2_account_is_upgraded_on_login(anon):
+def stored_hash(db):
+    return run_db(db.first("SELECT hashed_password FROM user"))["hashed_password"]
+
+
+def test_old_argon2_account_is_upgraded_on_login(anon, db):
     """Accounts made before the switch still log in, and get the new hash."""
     pwdlib = pytest.importorskip("pwdlib")
     old_hash = pwdlib.PasswordHash.recommended().hash("password123")
-    session = next(app.dependency_overrides[get_session]())
-    session.add(User(username="old", hashed_password=old_hash))
-    session.commit()
+    run_db(db.run("INSERT INTO user (username, hashed_password, token_salt) VALUES ('old', ?, 'salt')", old_hash))
 
     wrong = anon.post("/auth/token", data={"username": "old", "password": "nope"})
     assert wrong.status_code == 401
-    assert session.exec(select(User)).one().hashed_password == old_hash
+    assert stored_hash(db) == old_hash
 
     response = anon.post("/auth/token", data={"username": "old", "password": "password123"})
     assert response.status_code == 200
-    session.expire_all()
-    new_hash = session.exec(select(User)).one().hashed_password
+    new_hash = stored_hash(db)
     assert new_hash.startswith("pbkdf2-sha256$")
     assert run(passwords.verify_password("password123", new_hash))
     assert anon.post("/auth/token", data={"username": "old", "password": "password123"}).status_code == 200

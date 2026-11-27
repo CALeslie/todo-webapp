@@ -10,7 +10,7 @@ see and change your own (see src/auth.py for how login works).
 """
 
 import math
-from contextlib import asynccontextmanager
+import sys
 from pathlib import Path
 from typing import Annotated
 
@@ -19,20 +19,23 @@ from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
-from sqlmodel import Session, func, select
 
-from src.auth import CurrentUser
+if __name__ == "main" and "src" not in sys.modules:
+    # On a Cloudflare Worker, Wrangler uploads src/'s files as top-level
+    # modules, so this file is loaded as `main` and there's no `src` package.
+    # Register one that points at this folder, so the imports below work the
+    # same as they do locally.
+    import types
+
+    _src = types.ModuleType("src")
+    _src.__path__ = [str(Path(__file__).parent)]
+    sys.modules["src"] = _src
+
+from src.auth import CurrentUser  # noqa: E402  (the block above has to run first)
 from src.auth import router as auth_router
-from src.database import SessionDep, create_db_and_tables
+from src.database import Database, DbDep
 from src.models import PublicPin, Todo, TodoCreate, TodoOrder, TodoPublic, TodoUpdate, User, as_utc
 from src.moderation import router as moderation_router
-
-
-@asynccontextmanager
-async def lifespan(app: FastAPI):
-    """Code before `yield` runs once when the server starts."""
-    create_db_and_tables()
-    yield
 
 
 app = FastAPI(
@@ -40,7 +43,6 @@ app = FastAPI(
     description="A small CRUD API for learning FastAPI. "
     "Register at /auth/register, then click **Authorize** to log in.",
     version="0.5.0",
-    lifespan=lifespan,
 )
 
 app.include_router(auth_router)
@@ -87,10 +89,15 @@ class PageStaticFiles(StaticFiles):
         return response
 
 
-def get_todo_or_404(session: Session, todo_id: int, user: User) -> Todo:
+async def get_todo(db: Database, todo_id: int) -> Todo | None:
+    row = await db.first("SELECT * FROM todo WHERE id = ?", todo_id)
+    return None if row is None else Todo.model_validate(row)
+
+
+async def get_todo_or_404(db: Database, todo_id: int, user: User) -> Todo:
     """Fetch one of the user's to-dos. Someone else's to-do gets the same 404
     as a missing one, so users can't even tell which ids exist."""
-    todo = session.get(Todo, todo_id)
+    todo = await get_todo(db, todo_id)
     if todo is None or todo.user_id != user.id:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -121,6 +128,12 @@ def check_location(todo: TodoCreate | Todo, user: User) -> None:
         )
 
 
+# The todo table's columns, apart from id, which the database assigns.
+# They're pasted into SQL, so they're fixed here and never come from a request.
+EDITABLE_COLUMNS = ["title", "description", "done", "latitude", "longitude", "due_at", "is_public"]
+TODO_COLUMNS = EDITABLE_COLUMNS + ["user_id", "position"]
+
+
 # --- Endpoints --------------------------------------------------------------
 
 
@@ -139,8 +152,8 @@ def old_ui_address():
 
 
 @app.get("/todos", response_model=list[TodoPublic], tags=["todos"])
-def list_todos(
-    session: SessionDep,
+async def list_todos(
+    db: DbDep,
     user: CurrentUser,
     done: bool | None = None,
     limit: Annotated[int, Query(ge=1, le=1000)] = 100,
@@ -152,18 +165,18 @@ def list_todos(
     - `done=true` / `done=false` to filter by status
     - `limit` and `offset` for pagination
     """
-    # Roughly: SELECT * FROM todo WHERE user_id = ? [AND done = ?]
-    #          ORDER BY done, position, id LIMIT ? OFFSET ?
     # done is stored as 0 or 1, so sorting by it puts open (0) before done (1).
-    query = select(Todo).where(Todo.user_id == user.id)
+    sql, params = "SELECT * FROM todo WHERE user_id = ?", [user.id]
     if done is not None:
-        query = query.where(Todo.done == done)
-    query = query.order_by(Todo.done, Todo.position, Todo.id).offset(offset).limit(limit)
-    return session.exec(query).all()
+        sql += " AND done = ?"
+        params.append(done)
+    sql += " ORDER BY done, position, id LIMIT ? OFFSET ?"
+    rows = await db.all(sql, *params, limit, offset)
+    return [Todo.model_validate(row) for row in rows]
 
 
 @app.put("/todos/order", status_code=status.HTTP_204_NO_CONTENT, tags=["todos"])
-def reorder_todos(payload: TodoOrder, session: SessionDep, user: CurrentUser):
+async def reorder_todos(payload: TodoOrder, db: DbDep, user: CurrentUser):
     """Reorder your to-dos. Send their ids in the order you want them.
 
     You can send all of your to-dos or just some (say, only the open ones).
@@ -174,69 +187,68 @@ def reorder_todos(payload: TodoOrder, session: SessionDep, user: CurrentUser):
     if len(set(ids)) != len(ids):
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, detail="Each id may appear only once")
 
-    todos = session.exec(select(Todo).where(Todo.user_id == user.id, Todo.id.in_(ids))).all()
+    marks = ", ".join("?" for _ in ids)  # one ? per id
+    todos = await db.all(f"SELECT id, position FROM todo WHERE user_id = ? AND id IN ({marks})", user.id, *ids)
     if len(todos) != len(ids):  # some ids are missing or belong to someone else
-        found = {todo.id for todo in todos}
+        found = {todo["id"] for todo in todos}
         missing = [i for i in ids if i not in found]
         raise HTTPException(status.HTTP_404_NOT_FOUND, detail=f"To-do {missing[0]} not found")
 
     # Take the places these to-dos already use, then hand them out again in
     # the new order: the first id gets the smallest place, and so on.
-    by_id = {todo.id: todo for todo in todos}
-    places = sorted(todo.position for todo in todos)
+    places = sorted(todo["position"] for todo in todos)
     if len(set(places)) != len(places):
         # Two share a place (e.g. right after an upgrade): make them distinct
         # by moving this group after everything else in the list.
-        top = session.exec(select(func.max(Todo.position)).where(Todo.user_id == user.id)).one()
+        top = (await db.first("SELECT max(position) AS top FROM todo WHERE user_id = ?", user.id))["top"]
         places = list(range(top + 1, top + 1 + len(ids)))
-    for todo_id, place in zip(ids, places):
-        by_id[todo_id].position = place
-        session.add(by_id[todo_id])
-    session.commit()
+    # All or nothing, so a failure can't leave the list half reordered.
+    await db.batch([
+        ("UPDATE todo SET position = ? WHERE id = ?", (place, todo_id)) for todo_id, place in zip(ids, places)
+    ])
 
 
 @app.get("/pins/public", response_model=list[PublicPin], tags=["map"])
-def public_pins(session: SessionDep, user: CurrentUser):
+async def public_pins(db: DbDep, user: CurrentUser):
     """Every user's public pins (yours included), with who posted each one."""
-    # Roughly: SELECT todo.*, user.username FROM todo JOIN user ON ...
-    #          WHERE is_public AND latitude IS NOT NULL
-    rows = session.exec(
-        select(Todo, User.username)
-        .join(User, Todo.user_id == User.id)
-        .where(Todo.is_public == True, Todo.latitude.is_not(None))  # noqa: E712
-        .order_by(Todo.id)
-    ).all()
-    return [PublicPin.model_validate({**todo.model_dump(), "username": username}) for todo, username in rows]
+    rows = await db.all(
+        "SELECT todo.*, user.username FROM todo JOIN user ON todo.user_id = user.id"
+        " WHERE todo.is_public = 1 AND todo.latitude IS NOT NULL ORDER BY todo.id"
+    )
+    return [PublicPin.model_validate(row) for row in rows]
 
 
 @app.get("/todos/{todo_id}", response_model=TodoPublic, tags=["todos"])
-def read_todo(todo_id: int, session: SessionDep, user: CurrentUser):
+async def read_todo(todo_id: int, db: DbDep, user: CurrentUser):
     """Get one of your to-dos by its id."""
-    return get_todo_or_404(session, todo_id, user)
+    return await get_todo_or_404(db, todo_id, user)
 
 
 @app.post("/todos", response_model=TodoPublic, status_code=status.HTTP_201_CREATED, tags=["todos"])
-def create_todo(payload: TodoCreate, session: SessionDep, user: CurrentUser):
+async def create_todo(payload: TodoCreate, db: DbDep, user: CurrentUser):
     """Create a new to-do owned by you, at the end of your list.
     Returns 201 Created with the new item."""
-    last = session.exec(select(func.max(Todo.position)).where(Todo.user_id == user.id)).one()
+    last = (await db.first("SELECT max(position) AS last FROM todo WHERE user_id = ?", user.id))["last"]
     position = 0 if last is None else last + 1
     check_location(payload, user)
     todo = Todo.model_validate(payload, update={"user_id": user.id, "position": position})
-    session.add(todo)
-    session.commit()  # saves to the database, which assigns the id
-    session.refresh(todo)  # reloads the row so todo.id is filled in
+    columns = ", ".join(TODO_COLUMNS)
+    marks = ", ".join("?" for _ in TODO_COLUMNS)
+    # The database assigns the id.
+    todo.id = await db.run(
+        f"INSERT INTO todo ({columns}) VALUES ({marks})", *(getattr(todo, column) for column in TODO_COLUMNS)
+    )
     return todo
 
 
 @app.patch("/todos/{todo_id}", response_model=TodoPublic, tags=["todos"])
-def update_todo(todo_id: int, payload: TodoUpdate, session: SessionDep, user: CurrentUser):
+async def update_todo(todo_id: int, payload: TodoUpdate, db: DbDep, user: CurrentUser):
     """Update some fields of one of your to-dos. Fields you leave out stay the same.
 
     To pin it on the map, send `latitude` and `longitude`; to remove the pin,
     send both as `null` (that also makes it private again). Send `due_at` as
     `null` to remove the date."""
-    todo = get_todo_or_404(session, todo_id, user)
+    todo = await get_todo_or_404(db, todo_id, user)
     changes = payload.model_dump(exclude_unset=True)
     if changes.get("is_public", False) is None:
         del changes["is_public"]  # null means "leave it as it is" here
@@ -246,18 +258,18 @@ def update_todo(todo_id: int, payload: TodoUpdate, session: SessionDep, user: Cu
         # suddenly show it to everyone.
         todo.is_public = False
     check_location(todo, user)  # checks the result, so sending just one half fails
-    session.add(todo)
-    session.commit()
-    session.refresh(todo)
-    return todo
+    settings = ", ".join(f"{column} = ?" for column in EDITABLE_COLUMNS)
+    await db.run(
+        f"UPDATE todo SET {settings} WHERE id = ?", *(getattr(todo, column) for column in EDITABLE_COLUMNS), todo.id
+    )
+    return await get_todo(db, todo.id)
 
 
 @app.delete("/todos/{todo_id}", status_code=status.HTTP_204_NO_CONTENT, tags=["todos"])
-def delete_todo(todo_id: int, session: SessionDep, user: CurrentUser):
+async def delete_todo(todo_id: int, db: DbDep, user: CurrentUser):
     """Delete one of your to-dos. Returns 204 No Content on success."""
-    todo = get_todo_or_404(session, todo_id, user)
-    session.delete(todo)
-    session.commit()
+    todo = await get_todo_or_404(db, todo_id, user)
+    await db.run("DELETE FROM todo WHERE id = ?", todo.id)
 
 
 # --- The web page -------------------------------------------------------------
@@ -266,5 +278,18 @@ def delete_todo(todo_id: int, session: SessionDep, user: CurrentUser):
 # is in frontend/; `npm run build` there writes the finished files here.
 # This has to come last: routes are tried in order, and this one answers
 # every path, so anything after it (an endpoint, say) would never be reached.
+#
+# check_dir=False: if the folder isn't there (a Cloudflare Worker doesn't get
+# it yet), the app still starts and the page just answers 404.
 STATIC_DIR = Path(__file__).parent / "static"
-app.mount("/", PageStaticFiles(directory=STATIC_DIR, html=True), name="page")
+app.mount("/", PageStaticFiles(directory=STATIC_DIR, html=True, check_dir=False), name="page")
+
+
+# --- Running on Cloudflare Workers ----------------------------------------------
+
+# On a Worker (Python there runs in Pyodide), Cloudflare calls `Default` for
+# every request. Locally nothing here runs, so the `workers` package isn't needed.
+if sys.platform == "emscripten":
+    from workers import asgi
+
+    Default = asgi.entrypoint(app)

@@ -1,28 +1,28 @@
-"""Make a user an admin (or take it away). Run from the todo-api folder:
+"""Make a user an admin (or take it away). Run from the todo-webapp folder:
 
     python -m src.make_admin alice           # alice becomes an admin
     python -m src.make_admin alice --remove  # alice is a normal user again
+
+This changes your local todos.db. For the D1 database on Cloudflare, run
+Wrangler instead (see "Admins and moderation" in the README):
+
+    npx wrangler d1 execute todo-webapp --remote --command "UPDATE user SET is_admin = 1 WHERE username = 'alice'"
 
 There's deliberately no API endpoint for this: only someone who can run
 commands on the server (you) can create admins.
 """
 
 import argparse
+import asyncio
 
-from sqlmodel import Session, select
-
-from src.database import create_db_and_tables, engine
-from src.models import User
+from src.database import LOCAL_DATABASE, Database, SQLiteDatabase, apply_migrations
 
 
-def set_admin(session: Session, username: str, is_admin: bool) -> bool:
+async def set_admin(db: Database, username: str, is_admin: bool) -> bool:
     """Returns False if there's no such user."""
-    user = session.exec(select(User).where(User.username == username)).first()
-    if user is None:
+    if await db.first("SELECT id FROM user WHERE username = ?", username) is None:
         return False
-    user.is_admin = is_admin
-    session.add(user)
-    session.commit()
+    await db.run("UPDATE user SET is_admin = ? WHERE username = ?", is_admin, username)
     return True
 
 
@@ -32,10 +32,13 @@ def main() -> None:
     parser.add_argument("--remove", action="store_true", help="take admin rights away instead")
     args = parser.parse_args()
 
-    create_db_and_tables()  # makes sure the is_admin column exists
-    with Session(engine) as session:
-        if not set_admin(session, args.username, not args.remove):
+    db = SQLiteDatabase(LOCAL_DATABASE)
+    try:
+        apply_migrations(db)  # makes sure the tables exist
+        if not asyncio.run(set_admin(db, args.username, not args.remove)):
             raise SystemExit(f"No user called {args.username!r}. They need to register first.")
+    finally:
+        db.close()
     print(f"{args.username} is {'no longer' if args.remove else 'now'} an admin. "
           "They may need to reload the page to see the change.")
 
