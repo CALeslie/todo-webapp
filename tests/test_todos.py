@@ -710,6 +710,29 @@ def test_one_address_cant_try_many_accounts(anon):
     assert bad_login(anon, "someone-new").status_code == 429
 
 
+def test_parallel_guesses_cant_get_round_the_limit(anon):
+    """Many wrong guesses sent at the same moment still get only 5 real
+    password checks; the rest are refused with 429. httpx.AsyncClient sends
+    them all at once to the app (TestClient can only send one at a time)."""
+    import asyncio
+
+    import httpx
+
+    anon.post("/auth/register", json={"username": "alice", "password": "password123"})
+
+    async def guess_all_at_once():
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            return await asyncio.gather(*(
+                client.post("/auth/token", data={"username": "alice", "password": "wrong-password"})
+                for _ in range(20)
+            ))
+
+    codes = [response.status_code for response in asyncio.run(guess_all_at_once())]
+    assert codes.count(401) == 5
+    assert codes.count(429) == 15
+
+
 def test_local_server_ignores_a_made_up_address_header(anon):
     """Only Cloudflare sets CF-Connecting-IP. Without Cloudflare in front,
     anyone could send it, so a local server must not believe it."""

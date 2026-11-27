@@ -2,6 +2,9 @@
 databases: failed logins and registrations. The tests in test_todos.py
 check them through the API."""
 
+import asyncio
+import json
+
 import pytest
 
 from src.ratelimit import (
@@ -42,8 +45,10 @@ def is_blocked(limiter, db, address, username):
 
 
 def fail(limiter, db, address, username, times=1):
+    """Make failed attempts. An attempt counts as a failure unless
+    succeeded() is called for it, as when the password was wrong."""
     for _ in range(times):
-        run(limiter.failed(db, address, username))
+        run(limiter.attempt(db, address, username))
 
 
 def test_blocks_after_too_many_failures(db):
@@ -109,9 +114,10 @@ def test_one_address_cant_try_many_accounts(db):
 
 def test_success_clears_only_that_account(db):
     limiter = LoginLimiter(clock=Clock())
-    fail(limiter, db, "1.2.3.4", "alice", MAX_PER_ACCOUNT)
+    fail(limiter, db, "1.2.3.4", "alice", MAX_PER_ACCOUNT - 1)
     fail(limiter, db, "1.2.3.4", "bob", MAX_PER_ACCOUNT)
-    run(limiter.succeeded(db, "1.2.3.4", "alice"))
+    attempt = run(limiter.attempt(db, "1.2.3.4", "alice"))  # the right password, this time
+    run(limiter.succeeded(db, attempt))
     assert not is_blocked(limiter, db, "1.2.3.4", "alice")
     assert is_blocked(limiter, db, "1.2.3.4", "bob")
 
@@ -121,6 +127,96 @@ def test_usernames_cant_be_mixed_up_with_addresses(db):
     limiter = LoginLimiter(clock=Clock())
     fail(limiter, db, "1.2.3.4", "a b", MAX_PER_ACCOUNT)
     assert not is_blocked(limiter, db, "1.2.3.4 a", "b")
+
+
+class Interleaved:
+    """Wraps a database so that every call lets other tasks run first, the
+    way every D1 call on a Worker waits for an answer. Without this the
+    test databases answer at once, and tasks never get the chance to overlap."""
+
+    def __init__(self, db):
+        self._db = db
+
+    def __getattr__(self, name):
+        method = getattr(self._db, name)
+
+        async def call(*args):
+            await asyncio.sleep(0)  # let the other attempts go first
+            return await method(*args)
+
+        return call
+
+
+def attempt_all_at_once(limiter, db, address, username, times):
+    """Start `times` attempts together. Returns how many were let through."""
+
+    async def one():
+        try:
+            await limiter.attempt(db, address, username)
+        except Exception as error:
+            assert error.status_code == 429
+            return False
+        return True
+
+    async def all_of_them():
+        return await asyncio.gather(*(one() for _ in range(times)))
+
+    return run(all_of_them()).count(True)
+
+
+def account_rows(db, address, username):
+    key = json.dumps(["account", address, username])
+    return len(run(db.all("SELECT * FROM login_failure WHERE key = ?", key)))
+
+
+def test_attempts_at_the_same_moment_cant_get_round_the_limit(db):
+    limiter = LoginLimiter(clock=Clock())
+    let_through = attempt_all_at_once(limiter, Interleaved(db), "1.2.3.4", "alice", 20)
+    assert let_through == MAX_PER_ACCOUNT
+    # The refused attempts aren't kept, so they don't make the block longer.
+    assert account_rows(db, "1.2.3.4", "alice") == MAX_PER_ACCOUNT
+
+
+def test_the_address_limit_holds_too_at_the_same_moment(db):
+    limiter = LoginLimiter(clock=Clock())
+
+    async def many_usernames():
+        async def one(i):
+            try:
+                await limiter.attempt(Interleaved(db), "1.2.3.4", f"user{i}")
+            except Exception:
+                return False
+            return True
+        return await asyncio.gather(*(one(i) for i in range(MAX_PER_ADDRESS + 20)))
+
+    assert run(many_usernames()).count(True) == MAX_PER_ADDRESS
+
+
+def test_blocked_attempts_are_not_recorded(db):
+    """Retrying while blocked doesn't push the end of the block back."""
+    clock = Clock()
+    limiter = LoginLimiter(clock=clock)
+    fail(limiter, db, "1.2.3.4", "alice", MAX_PER_ACCOUNT)
+    clock.now += 60
+    with pytest.raises(Exception) as blocked:
+        run(limiter.attempt(db, "1.2.3.4", "alice"))
+    assert blocked.value.status_code == 429
+    assert blocked.value.headers["Retry-After"] == str(WINDOW_SECONDS - 60)
+    assert account_rows(db, "1.2.3.4", "alice") == MAX_PER_ACCOUNT
+
+
+def test_a_successful_attempt_leaves_no_rows(db):
+    """An attempt is written down before the password is checked. If the
+    password was right, both of its rows go again, so a success doesn't
+    count towards the per-address limit."""
+    limiter = LoginLimiter(clock=Clock())
+    fail(limiter, db, "1.2.3.4", "alice", 2)
+    fail(limiter, db, "1.2.3.4", "bob")
+    attempt = run(limiter.attempt(db, "1.2.3.4", "alice"))
+    run(limiter.succeeded(db, attempt))
+    keys = [row["key"] for row in run(db.all("SELECT key FROM login_failure"))]
+    assert sorted(keys) == sorted([json.dumps(["account", "1.2.3.4", "bob"])]
+                                  + [json.dumps(["address", "1.2.3.4"])] * 3)
 
 
 def test_expired_failures_are_deleted(db):
