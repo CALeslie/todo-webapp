@@ -28,7 +28,7 @@ from fastapi.security import OAuth2PasswordBearer, OAuth2PasswordRequestForm
 from src import passwords
 from src.database import Database, DbDep
 from src.models import AccountDeletion, Me, Token, User, UserCreate, UserPublic
-from src.ratelimit import client_address, login_limiter
+from src.ratelimit import client_address, login_limiter, register_limiter
 
 ALGORITHM = "HS256"
 ACCESS_TOKEN_EXPIRE = timedelta(days=1)
@@ -153,8 +153,12 @@ router = APIRouter(prefix="/auth", tags=["auth"])
 
 
 @router.post("/register", response_model=UserPublic, status_code=status.HTTP_201_CREATED)
-async def register(payload: UserCreate, db: DbDep):
-    """Create an account. Returns 409 Conflict if the username is taken."""
+async def register(payload: UserCreate, db: DbDep, request: Request):
+    """Create an account. Returns 409 Conflict if the username is taken, and
+    429 after too many attempts from one address (see src/ratelimit.py)."""
+    # First, before any slow work: hashing the password below is the most
+    # expensive thing this app does, so a blocked attempt mustn't get there.
+    await register_limiter.attempt(db, client_address(request))
     if await get_user_by(db, "username", payload.username) is not None:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="That username is taken")
 

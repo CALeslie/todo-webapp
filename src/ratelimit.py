@@ -1,4 +1,4 @@
-"""Slow down password guessing.
+"""Slow down password guessing, and mass account creation.
 
 Every failed login (or failed account deletion) is remembered for a while.
 Too many failures and further attempts get **429 Too Many Requests** until
@@ -16,9 +16,20 @@ runs as many separate copies that share no memory and can be stopped at
 any moment, so counts kept in memory would be split between copies and
 forgotten early. Every copy sees the same table.
 
+Registrations are limited too (see RegisterLimiter below): each new account
+costs a slow password hash and a database write, and without a limit a
+script could make thousands of accounts, or a user banned from public pins
+could just make a new one.
+
 Two requests checked at the very same moment can both get through before
-either failure is recorded, so a determined guesser may get one or two
-extra tries. That's fine for slowing guessing down.
+either is recorded, so a determined guesser may get one or two extra
+tries. That's fine for slowing things down.
+
+About the table's name: login_failure was made for failed logins, and now
+also holds registration attempts (keys starting with "register"). It's
+still just "something this address did, and when", so it's reused rather
+than renamed: renaming a table on the live D1 database would need a
+migration and change nothing about how the app behaves.
 """
 
 import json
@@ -33,6 +44,16 @@ WINDOW_SECONDS = 15 * 60          # failures count for 15 minutes
 MAX_PER_ACCOUNT = 5               # failures per username + address
 MAX_PER_ADDRESS = 30              # failures per address, across all usernames
 
+REGISTER_WINDOW_SECONDS = 60 * 60  # registration attempts count for an hour
+MAX_REGISTRATIONS = 5              # registration attempts per address
+
+# How long rows are kept before being deleted. Both limiters share one table
+# and either may do the cleaning, so it has to be the LONGER window: deleting
+# after 15 minutes would forget registrations that should still count for an
+# hour. (Failed logins just stay a little longer than needed, which is
+# harmless: the checks only look at rows inside their own window.)
+KEEP_SECONDS = max(WINDOW_SECONDS, REGISTER_WINDOW_SECONDS)
+
 
 def client_address(request: Request) -> str:
     """The address of the person making the request.
@@ -45,6 +66,17 @@ def client_address(request: Request) -> str:
         if address := request.headers.get("cf-connecting-ip"):
             return address
     return request.client.host if request.client else "unknown"
+
+
+def too_many(message: str, wait: float) -> HTTPException:
+    """A 429 reply saying how long to wait, in words and in the Retry-After
+    header (seconds), which programs can read."""
+    minutes = max(1, math.ceil(wait / 60))
+    return HTTPException(
+        status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+        detail=f"{message} Try again in {minutes} minute{'s' if minutes != 1 else ''}.",
+        headers={"Retry-After": str(math.ceil(wait))},
+    )
 
 
 class LoginLimiter:
@@ -75,18 +107,13 @@ class LoginLimiter:
             if len(recent) >= limit:
                 wait = max(wait, WINDOW_SECONDS - (now - recent[-1]["failed_at"]))
         if wait > 0:
-            minutes = max(1, math.ceil(wait / 60))
-            raise HTTPException(
-                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-                detail=f"Too many failed attempts. Try again in {minutes} minute{'s' if minutes != 1 else ''}.",
-                headers={"Retry-After": str(math.ceil(wait))},
-            )
+            raise too_many("Too many failed attempts.", wait)
 
     async def failed(self, db: Database, address: str, username: str) -> None:
         """Remember a failure, and forget the ones that no longer count."""
         now = self._clock()
         await db.batch([
-            ("DELETE FROM login_failure WHERE failed_at <= ?", (now - WINDOW_SECONDS,)),
+            ("DELETE FROM login_failure WHERE failed_at <= ?", (now - KEEP_SECONDS,)),
             *(("INSERT INTO login_failure (key, failed_at) VALUES (?, ?)", (key, now))
               for key, _ in self._keys(address, username)),
         ])
@@ -97,3 +124,46 @@ class LoginLimiter:
 
 
 login_limiter = LoginLimiter()
+
+
+class RegisterLimiter:
+    """At most MAX_REGISTRATIONS registration attempts per address per hour.
+
+    Every attempt that gets past the limit counts, whether it then makes an
+    account or not (a taken username still costs a database lookup, and
+    counting only successes would let a script probe usernames for free).
+    Attempts refused with 429 aren't counted, so retrying while blocked
+    doesn't make the wait longer.
+
+    5 an hour is plenty for a family sharing one home address, but a script
+    can only make 120 accounts a day from one address instead of thousands."""
+
+    def __init__(self, clock=time.time):
+        self._clock = clock
+
+    @staticmethod
+    def _key(address: str) -> str:
+        return json.dumps(["register", address])
+
+    async def attempt(self, db: Database, address: str) -> None:
+        """Reply 429 if this address has registered too often lately;
+        otherwise count this attempt. Call it BEFORE hashing the password,
+        so a blocked attempt costs almost nothing."""
+        now = self._clock()
+        key = self._key(address)
+        recent = await db.all(
+            "SELECT failed_at FROM login_failure WHERE key = ? AND failed_at > ?"
+            " ORDER BY failed_at DESC LIMIT ?",
+            key, now - REGISTER_WINDOW_SECONDS, MAX_REGISTRATIONS,
+        )
+        if len(recent) >= MAX_REGISTRATIONS:
+            # Allowed again once the oldest attempt that counts expires.
+            wait = REGISTER_WINDOW_SECONDS - (now - recent[-1]["failed_at"])
+            raise too_many("Too many new accounts from your address.", wait)
+        await db.batch([
+            ("DELETE FROM login_failure WHERE failed_at <= ?", (now - KEEP_SECONDS,)),
+            ("INSERT INTO login_failure (key, failed_at) VALUES (?, ?)", (key, now)),
+        ])
+
+
+register_limiter = RegisterLimiter()

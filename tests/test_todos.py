@@ -683,6 +683,56 @@ def test_local_server_ignores_a_made_up_address_header(anon):
     assert bad_login(anon).status_code == 429
 
 
+# --- Registration rate limiting -------------------------------------------------
+
+
+def register(client, username, **kwargs):
+    return client.post("/auth/register", json={"username": username, "password": "password123"}, **kwargs)
+
+
+def test_too_many_registrations_are_blocked(anon):
+    assert register(anon, "alice").status_code == 201
+    assert register(anon, "alice").status_code == 409  # a refused one still counts
+    for i in range(3):
+        assert register(anon, f"user{i}").status_code == 201
+    blocked = register(anon, "one-too-many")
+    assert blocked.status_code == 429
+    assert "Too many new accounts" in blocked.json()["detail"]
+    assert "Try again in 60 minutes" in blocked.json()["detail"]
+    assert int(blocked.headers["Retry-After"]) > 0
+    # Logging in to the accounts already made still works.
+    assert anon.post("/auth/token", data={"username": "alice", "password": "password123"}).status_code == 200
+
+
+def test_blocked_registration_doesnt_hash_the_password(anon, monkeypatch):
+    """Hashing is the expensive part, so the limit is checked before it."""
+    from src import passwords
+
+    hashed = []
+    real_hash = passwords.hash_password
+
+    async def counting_hash(password):
+        hashed.append(password)
+        return await real_hash(password)
+
+    monkeypatch.setattr(passwords, "hash_password", counting_hash)
+    for i in range(5):
+        register(anon, f"user{i}")
+    assert len(hashed) == 5
+    assert register(anon, "one-too-many").status_code == 429
+    assert len(hashed) == 5  # no hash for the refused attempt
+
+
+def test_worker_limits_registrations_per_visitor(anon):
+    from fastapi.testclient import TestClient
+
+    worker = TestClient(as_worker(app, WorkerEnv(SECRET_KEY="worker-secret-0123456789abcdef0123456789")))
+    for i in range(5):
+        assert register(worker, f"bot{i}", headers={"CF-Connecting-IP": "203.0.113.9"}).status_code == 201
+    assert register(worker, "bot5", headers={"CF-Connecting-IP": "203.0.113.9"}).status_code == 429
+    assert register(worker, "ada", headers={"CF-Connecting-IP": "198.51.100.7"}).status_code == 201
+
+
 # --- The web page -------------------------------------------------------------
 
 def test_page_caching_headers(anon):

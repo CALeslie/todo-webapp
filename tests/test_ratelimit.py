@@ -1,9 +1,19 @@
-"""Tests for the login rate limiter (src/ratelimit.py) on its own, against
-both databases. The tests in test_todos.py check it through the API."""
+"""Tests for the rate limiters (src/ratelimit.py) on their own, against both
+databases: failed logins and registrations. The tests in test_todos.py
+check them through the API."""
 
 import pytest
 
-from src.ratelimit import MAX_PER_ACCOUNT, MAX_PER_ADDRESS, WINDOW_SECONDS, LoginLimiter
+from src.ratelimit import (
+    KEEP_SECONDS,
+    MAX_PER_ACCOUNT,
+    MAX_PER_ADDRESS,
+    MAX_REGISTRATIONS,
+    REGISTER_WINDOW_SECONDS,
+    WINDOW_SECONDS,
+    LoginLimiter,
+    RegisterLimiter,
+)
 from tests.test_database import make_d1, make_sqlite, run
 
 
@@ -118,7 +128,88 @@ def test_expired_failures_are_deleted(db):
     clock = Clock()
     limiter = LoginLimiter(clock=clock)
     fail(limiter, db, "1.2.3.4", "alice", 3)
-    clock.now += WINDOW_SECONDS
+    clock.now += KEEP_SECONDS  # the longest window of the two limiters, see KEEP_SECONDS
     fail(limiter, db, "5.6.7.8", "bob")
     rows = run(db.all("SELECT * FROM login_failure"))
     assert len(rows) == 2  # bob's account and address rows only
+
+
+# --- Registrations ----------------------------------------------------------------
+
+
+def register_blocked(limiter, db, address):
+    """Try to register once. True if the attempt was refused with 429."""
+    try:
+        run(limiter.attempt(db, address))
+    except Exception as error:
+        assert error.status_code == 429
+        return True
+    return False
+
+
+def test_registrations_are_limited_per_address(db):
+    limiter = RegisterLimiter(clock=Clock())
+    for _ in range(MAX_REGISTRATIONS):
+        assert not register_blocked(limiter, db, "1.2.3.4")
+    assert register_blocked(limiter, db, "1.2.3.4")
+    assert not register_blocked(limiter, db, "5.6.7.8")  # a different address isn't blocked
+
+
+def test_registration_block_expires(db):
+    clock = Clock()
+    limiter = RegisterLimiter(clock=clock)
+    for _ in range(MAX_REGISTRATIONS):
+        run(limiter.attempt(db, "1.2.3.4"))
+    clock.now += REGISTER_WINDOW_SECONDS - 1
+    assert register_blocked(limiter, db, "1.2.3.4")
+    clock.now += 1
+    assert not register_blocked(limiter, db, "1.2.3.4")
+
+
+def test_registration_retry_after_says_when_the_block_ends(db):
+    clock = Clock()
+    limiter = RegisterLimiter(clock=clock)
+    for _ in range(MAX_REGISTRATIONS):
+        run(limiter.attempt(db, "1.2.3.4"))
+    clock.now += 60
+    with pytest.raises(Exception) as blocked:
+        run(limiter.attempt(db, "1.2.3.4"))
+    assert blocked.value.headers["Retry-After"] == str(REGISTER_WINDOW_SECONDS - 60)
+    assert "Too many new accounts" in blocked.value.detail
+    assert "Try again in 59 minutes" in blocked.value.detail
+
+
+def test_refused_registrations_dont_extend_the_block(db):
+    """Only attempts that got through are counted, so retrying while blocked
+    doesn't push the end of the block further away."""
+    clock = Clock()
+    limiter = RegisterLimiter(clock=clock)
+    for _ in range(MAX_REGISTRATIONS):
+        run(limiter.attempt(db, "1.2.3.4"))
+    clock.now += 600
+    for _ in range(10):
+        assert register_blocked(limiter, db, "1.2.3.4")
+    clock.now += REGISTER_WINDOW_SECONDS - 600
+    assert not register_blocked(limiter, db, "1.2.3.4")
+
+
+def test_login_cleanup_keeps_recent_registrations(db):
+    """Both limiters share one table. A failed login deletes old rows, but
+    must not delete registrations that still count (their window is longer)."""
+    clock = Clock()
+    logins, registrations = LoginLimiter(clock=clock), RegisterLimiter(clock=clock)
+    for _ in range(MAX_REGISTRATIONS):
+        run(registrations.attempt(db, "1.2.3.4"))
+    clock.now += WINDOW_SECONDS + 60   # past the login window, inside the register one
+    fail(logins, db, "5.6.7.8", "bob")
+    assert register_blocked(registrations, db, "1.2.3.4")
+
+
+def test_old_registrations_are_deleted(db):
+    clock = Clock()
+    limiter = RegisterLimiter(clock=clock)
+    run(limiter.attempt(db, "1.2.3.4"))
+    clock.now += KEEP_SECONDS
+    run(limiter.attempt(db, "5.6.7.8"))
+    rows = run(db.all("SELECT * FROM login_failure"))
+    assert len(rows) == 1  # only the new one
