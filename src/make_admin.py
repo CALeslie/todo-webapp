@@ -3,10 +3,12 @@
     python -m src.make_admin alice           # alice becomes an admin
     python -m src.make_admin alice --remove  # alice is a normal user again
 
-This changes your local todos.db. For the D1 database on Cloudflare, run
-Wrangler instead (see "Admins and moderation" in the README):
+This changes your local todos.db. For the D1 database on Cloudflare, use
+Wrangler instead: look up the account's id (check it lists exactly one
+account), then update that id (see "Admins and moderation" in the README):
 
-    npx wrangler d1 execute todo-webapp --remote --command "UPDATE user SET is_admin = 1 WHERE username = 'alice'"
+    npx wrangler d1 execute todo-webapp --remote --command "SELECT id, username FROM user WHERE username = 'alice' COLLATE NOCASE"
+    npx wrangler d1 execute todo-webapp --remote --command "UPDATE user SET is_admin = 1 WHERE id = 1"
 
 There's deliberately no API endpoint for this: only someone who can run
 commands on the server (you) can create admins.

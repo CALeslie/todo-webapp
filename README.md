@@ -126,10 +126,15 @@ python -m src.make_admin alice
 ```
 
 Add `--remove` to take it away. That changes your local `todos.db`; for the D1
-database on Cloudflare, run:
+database on Cloudflare, look up the account's id (check it lists exactly one
+account), then update that id:
 
 ```powershell
-npx wrangler d1 execute todo-webapp --remote --command "UPDATE user SET is_admin = 1 WHERE username = 'alice'"
+npx wrangler d1 execute todo-webapp --remote --command "SELECT id, username FROM user WHERE username = 'alice' COLLATE NOCASE"
+```
+
+```powershell
+npx wrangler d1 execute todo-webapp --remote --command "UPDATE user SET is_admin = 1 WHERE id = 1"
 ```
 
 Admins see a **Delete pin** button in other people's public pins. Deleting
