@@ -642,3 +642,9 @@ def test_removing_due_date_stores_null(client, db):
     assert client.patch(f"/todos/{todo_id}", json={"due_at": None}).status_code == 200
     assert client.get(f"/todos/{todo_id}").json()["due_at"] is None
     assert run_db(db.first("SELECT due_at FROM todo WHERE id = ?", todo_id)) == {"due_at": None}
+
+
+def test_headers_file_is_not_served(anon):
+    """src/static/_headers holds Cloudflare's caching rules. Cloudflare never
+    serves it, so the local server doesn't either."""
+    assert anon.get("/_headers").status_code == 404

@@ -1,0 +1,10 @@
+# Caching rules for the page when Cloudflare serves it (see "assets" in
+# wrangler.jsonc). Vite copies this file into src/static. Cloudflare reads
+# it but never serves it. Every other file gets Cloudflare's default:
+# "public, max-age=0, must-revalidate" with an ETag, so index.html and
+# tile-sw.js are re-checked on each visit and a new build shows up at once.
+#
+# Files in /assets/ have a hash of their contents in their names, so a
+# changed file always gets a new name: browsers can keep them for a year.
+/assets/*
+  Cache-Control: public, max-age=31536000, immutable

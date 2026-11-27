@@ -222,9 +222,20 @@ and run the Worker on your computer with a local copy of D1 (this needs
 uv run pywrangler dev
 ```
 
+The web page is served by Cloudflare straight from `src/static` (the
+`assets` section of `wrangler.jsonc`): a request that matches a file there,
+such as `/` or `/assets/...`, never reaches the Worker, and everything else
+goes to the FastAPI app. Caching rules for those files are in
+[frontend/public/_headers](frontend/public/_headers), which the build copies
+into `src/static`. When Cloudflare builds from your repository, the build
+command has to install the page's packages first:
+
+```
+cd frontend && npm ci && npm run build
+```
+
 Not everything works on a Worker yet: the login limits are kept in memory,
-`SECRET_KEY` must be set as a Worker secret, and the web page isn't served
-there (it answers 404).
+and `SECRET_KEY` must be set as a Worker secret.
 
 ## Due dates
 

@@ -38,3 +38,12 @@ def test_app_starts_without_sqlite3(tmp_path):
     )
     assert result.returncode == 0, result.stderr
     assert result.stdout.strip() == "started"
+
+
+def test_worker_caches_hashed_assets_for_good():
+    """On Cloudflare, the page's files are served straight from src/static
+    (wrangler.jsonc "assets"), not by FastAPI, so their caching comes from
+    the _headers file. Vite copies it there from frontend/public/."""
+    rules = (SRC / "static" / "_headers").read_text(encoding="utf-8").splitlines()
+    assets = rules.index("/assets/*")
+    assert rules[assets + 1].strip() == "Cache-Control: public, max-age=31536000, immutable"

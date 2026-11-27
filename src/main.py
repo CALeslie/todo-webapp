@@ -80,6 +80,13 @@ class PageStaticFiles(StaticFiles):
       name never changes, so the browser can keep it for a year without asking.
     """
 
+    async def get_response(self, path, scope):
+        # _headers holds Cloudflare's caching rules for these files (see
+        # frontend/public/_headers). Cloudflare never serves it; nor do we.
+        if Path(path).name == "_headers":
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND)
+        return await super().get_response(path, scope)
+
     def file_response(self, full_path, *args, **kwargs):
         response = super().file_response(full_path, *args, **kwargs)
         if Path(full_path).parent.name == "assets":
