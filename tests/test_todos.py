@@ -74,6 +74,23 @@ def test_duplicate_username_is_rejected(anon):
     assert response.status_code == 409
 
 
+@pytest.mark.parametrize("username", [
+    "\u0410lice",   # Cyrillic A, looks like "Alice"
+    "Alice\u200b",  # zero-width space on the end
+    "a l i c e",
+    "alice\n",
+    "al",           # too short
+])
+def test_username_must_be_letters_digits_and_a_few_symbols(anon, username):
+    response = anon.post("/auth/register", json={"username": username, "password": "password123"})
+    assert response.status_code == 422
+
+
+def test_username_may_use_dots_dashes_and_underscores(anon):
+    response = anon.post("/auth/register", json={"username": "Ada_L.ove-1", "password": "password123"})
+    assert response.status_code == 201
+
+
 def test_username_keeps_its_capitalization(anon):
     response = anon.post("/auth/register", json={"username": "AliceSmith", "password": "password123"})
     assert response.json()["username"] == "AliceSmith"

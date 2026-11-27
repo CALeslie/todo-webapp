@@ -74,8 +74,11 @@ class UserCreate(SQLModel):
     """What a client sends to register."""
 
     username: str = Field(
-        min_length=3, max_length=50, regex=r"^[A-Za-z0-9_.-]+$",
-        schema_extra={"examples": ["alice"]},
+        min_length=3, max_length=50,
+        # Only these ASCII characters, so a name can't pass for another one
+        # using lookalike letters or invisible characters. It goes in
+        # schema_extra because SQLModel's own `regex=` is silently ignored.
+        schema_extra={"pattern": r"^[A-Za-z0-9_.-]+$", "examples": ["alice"]},
     )
     password: str = Field(min_length=8, max_length=128, schema_extra={"examples": ["correct horse"]})
 
