@@ -117,17 +117,19 @@ async def authenticate(db: Database, request: Request, username: str, password: 
     Replies 429 instead after too many recent failures (see src/ratelimit.py).
     A user whose hash uses an older scheme gets a new one (see passwords.py)."""
     address = client_address(request)
-    await login_limiter.check(db, address, username)
+    # Written down as a failure *before* the slow password check, so that
+    # many requests sent at once can't all slip past the limit.
+    attempt = await login_limiter.attempt(db, address, username)
     user = await get_user_by(db, "username", username)
     hashed = user.hashed_password if user else passwords.DUMMY_HASH
     if not await passwords.verify_password(password, hashed) or user is None:
-        await login_limiter.failed(db, address, username)
+        # Nothing to record: the attempt is already counted as a failure.
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Wrong username or password",
             headers={"WWW-Authenticate": "Bearer"},
         )
-    await login_limiter.succeeded(db, address, username)
+    await login_limiter.succeeded(db, attempt)
     if passwords.needs_rehash(user.hashed_password):
         user.hashed_password = await passwords.hash_password(password)
         await db.run("UPDATE user SET hashed_password = ? WHERE id = ?", user.hashed_password, user.id)
