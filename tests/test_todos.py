@@ -256,13 +256,17 @@ def d1_client(anon):
 
 
 def test_reorder_many_todos_on_d1(d1_client):
-    """D1 allows at most 100 bound values per query. Reordering 150 to-dos
-    must still work, so the endpoint can't send one ? per id."""
-    for n in range(150):
-        d1_client.post("/todos", json={"title": f"T{n}"})
-    ids = list(range(150, 0, -1))  # reverse the whole list
+    """D1 allows at most 100 bound values per query. Reordering a full list
+    (MAX_TODOS_PER_USER to-dos, plus the user's id makes 101 values if each
+    id got its own ?) must still work, so the endpoint can't send one ? per id."""
+    from src.main import MAX_TODOS_PER_USER
+
+    count = MAX_TODOS_PER_USER
+    for n in range(count):
+        assert d1_client.post("/todos", json={"title": f"T{n}"}).status_code == 201
+    ids = list(range(count, 0, -1))  # reverse the whole list
     assert d1_client.put("/todos/order", json={"ids": ids}).status_code == 204
-    assert titles(d1_client, limit=1000) == [f"T{n}" for n in range(149, -1, -1)]
+    assert titles(d1_client, limit=1000) == [f"T{n}" for n in range(count - 1, -1, -1)]
 
     # The checks still work with a long list: a missing id is a 404.
     assert d1_client.put("/todos/order", json={"ids": ids + [999]}).status_code == 404
