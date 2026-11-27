@@ -163,7 +163,9 @@ class TodoPublic(TodoBase):
 class TodoOrder(SQLModel):
     """What a client sends to reorder to-dos: ids in the order they want."""
 
-    ids: list[int] = Field(min_length=1, schema_extra={"examples": [[3, 1, 2]]})
+    # At most 1000, the most GET /todos returns at once, so a client can't
+    # send a huge list that makes the server do lots of work for nothing.
+    ids: list[int] = Field(min_length=1, max_length=1000, schema_extra={"examples": [[3, 1, 2]]})
 
 
 class TodoUpdate(SQLModel):

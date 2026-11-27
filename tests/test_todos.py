@@ -9,8 +9,10 @@ import re
 
 import pytest
 
+from src.database import D1Database, SQLiteDatabase, apply_migrations, get_db
 from src.main import app
 from tests.conftest import run_db
+from tests.fake_d1 import FakeD1Binding
 
 
 def login_headers(client, username, password="password123"):
@@ -235,6 +237,41 @@ def test_cannot_reorder_someone_elses_todos(anon):
     anon.post("/todos", json={"title": "A2"}, headers=alice)
     response = anon.put("/todos/order", json={"ids": [2, 1]}, headers=bob)
     assert response.status_code == 404
+
+
+@pytest.fixture
+def d1_client(anon):
+    """Like `client`, but the app talks to the D1 stand-in (tests/fake_d1.py)
+    instead of plain SQLite, so D1's limits apply, like on Cloudflare."""
+    local = SQLiteDatabase(":memory:")
+    apply_migrations(local)
+
+    async def get_d1_db():
+        yield D1Database(FakeD1Binding(local.connection))
+
+    app.dependency_overrides[get_db] = get_d1_db  # replaces anon's SQLite one
+    anon.headers.update(login_headers(anon, "alice"))
+    yield anon
+    local.close()
+
+
+def test_reorder_many_todos_on_d1(d1_client):
+    """D1 allows at most 100 bound values per query. Reordering 150 to-dos
+    must still work, so the endpoint can't send one ? per id."""
+    for n in range(150):
+        d1_client.post("/todos", json={"title": f"T{n}"})
+    ids = list(range(150, 0, -1))  # reverse the whole list
+    assert d1_client.put("/todos/order", json={"ids": ids}).status_code == 204
+    assert titles(d1_client, limit=1000) == [f"T{n}" for n in range(149, -1, -1)]
+
+    # The checks still work with a long list: a missing id is a 404.
+    assert d1_client.put("/todos/order", json={"ids": ids + [999]}).status_code == 404
+
+
+def test_reorder_rejects_too_many_ids(client):
+    """More ids than anyone could have on one page is refused up front."""
+    response = client.put("/todos/order", json={"ids": list(range(1, 1002))})
+    assert response.status_code == 422
 
 
 # --- Map pins -------------------------------------------------------------------

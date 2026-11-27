@@ -140,6 +140,18 @@ def test_batch_runs_every_statement(db):
     assert run(db.all("SELECT username FROM user")) == [{"username": "bob"}]
 
 
+def test_d1_refuses_more_than_100_bound_values():
+    """Like real D1: one query may bind at most 100 values."""
+    db = make_d1()
+
+    def marks(n):  # "?, ?, ..." with n question marks
+        return ", ".join("?" for _ in range(n))
+
+    assert run(db.all(f"SELECT 1 WHERE -1 IN ({marks(100)})", *range(100))) == []  # 100 is fine
+    with pytest.raises(sqlite3.OperationalError, match="too many SQL variables"):
+        run(db.all(f"SELECT 1 WHERE -1 IN ({marks(101)})", *range(101)))
+
+
 def test_d1_sends_none_as_null():
     db = make_d1()
     run(db.run("INSERT INTO todo (title, done, due_at) VALUES (?, ?, ?)", "x", False, None))
