@@ -175,6 +175,22 @@ time, so only the database gives every copy the same count. On a Worker the
 visitor's address comes from Cloudflare's `CF-Connecting-IP` header; locally
 that header is ignored, because anyone could send it.
 
+**Registering** is limited too: at most **5 attempts per address per hour**
+(whether they make an account or not, e.g. a taken username), after which
+`POST /auth/register` returns **429** with a `Retry-After` header until the
+oldest attempt is an hour old. Each new account costs a slow password hash,
+and without a limit a script could make endless accounts, or someone banned
+from public pins could just register a new name. The check runs before the
+password is hashed, so a blocked attempt costs almost nothing. These
+attempts live in the same `login_failure` table (keys starting with
+`"register"`); rows are kept for an hour, the longer of the two windows.
+
+An extra layer worth adding: a **rate limiting rule** in the Cloudflare
+dashboard (Security → WAF → Rate limiting rules) for paths starting with
+`/auth/`. Cloudflare then turns away floods before they reach the Worker at
+all, so they don't use up its CPU time. The limits in the app still apply
+either way.
+
 ### Deleting an account
 
 On the login screen, **Delete my account…** opens a prompt that asks for the
