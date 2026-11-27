@@ -14,6 +14,7 @@ How it works:
 Nobody can forge a token without the secret key, so keep it secret.
 """
 
+import functools
 import os
 import secrets
 from datetime import datetime, timedelta, timezone
@@ -33,10 +34,12 @@ ALGORITHM = "HS256"
 ACCESS_TOKEN_EXPIRE = timedelta(days=1)
 
 
-def load_secret_key() -> str:
-    """Use the SECRET_KEY environment variable if it's set. Otherwise make a
-    random key once and keep it in a .secret_key file (ignored by git), so
-    logins survive server restarts."""
+@functools.cache
+def load_local_secret_key() -> str:
+    """The key on your computer: the SECRET_KEY environment variable if it's
+    set, otherwise a random key made once and kept in a .secret_key file
+    (ignored by git), so logins survive server restarts. Made on the first
+    request, not when the app loads."""
     if key := os.environ.get("SECRET_KEY"):
         return key
     key_file = Path(".secret_key")
@@ -47,18 +50,39 @@ def load_secret_key() -> str:
     return key
 
 
-SECRET_KEY = load_secret_key()
+def get_secret_key(request: Request) -> str:
+    """The key that signs login tokens, looked up for each request.
+
+    On a Cloudflare Worker it's the SECRET_KEY secret, which arrives with each
+    request in the Worker's env (set it with `npx wrangler secret put
+    SECRET_KEY`). The Worker never makes one up: every copy of the Worker has
+    to use the same key, or a token from one copy would fail on another. And
+    Workers don't allow randomness while the app loads, which is why nothing
+    here runs until a request comes in."""
+    env = request.scope.get("env")
+    if env is None:
+        return load_local_secret_key()
+    key = getattr(env, "SECRET_KEY", None)
+    if not key:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="SECRET_KEY isn't set for this Worker. Set it with: npx wrangler secret put SECRET_KEY",
+        )
+    return str(key)
+
+
+SecretKey = Annotated[str, Depends(get_secret_key)]
 
 # Tells FastAPI (and the /docs "Authorize" button) where to log in.
 oauth2_scheme = OAuth2PasswordBearer(tokenUrl="auth/token")
 
 
-def create_access_token(user: User) -> str:
+def create_access_token(user: User, secret_key: str) -> str:
     expires = datetime.now(timezone.utc) + ACCESS_TOKEN_EXPIRE
     # "sub" (subject) is the standard JWT field for who the token is about.
     # "salt" ties the token to this exact account (see User.token_salt).
     claims = {"sub": str(user.id), "salt": user.token_salt, "exp": expires}
-    return jwt.encode(claims, SECRET_KEY, algorithm=ALGORITHM)
+    return jwt.encode(claims, secret_key, algorithm=ALGORITHM)
 
 
 async def get_user_by(db: Database, column: str, value) -> User | None:
@@ -68,7 +92,7 @@ async def get_user_by(db: Database, column: str, value) -> User | None:
     return None if row is None else User.model_validate(row)
 
 
-async def get_current_user(token: Annotated[str, Depends(oauth2_scheme)], db: DbDep) -> User:
+async def get_current_user(token: Annotated[str, Depends(oauth2_scheme)], db: DbDep, secret_key: SecretKey) -> User:
     """Turn the token from the Authorization header into a User, or reply 401."""
     unauthorized = HTTPException(
         status_code=status.HTTP_401_UNAUTHORIZED,
@@ -76,7 +100,7 @@ async def get_current_user(token: Annotated[str, Depends(oauth2_scheme)], db: Db
         headers={"WWW-Authenticate": "Bearer"},
     )
     try:
-        payload = jwt.decode(token, SECRET_KEY, algorithms=[ALGORITHM])
+        payload = jwt.decode(token, secret_key, algorithms=[ALGORITHM])
         user_id = int(payload["sub"])
     except (jwt.InvalidTokenError, KeyError, ValueError):
         raise unauthorized
@@ -150,11 +174,13 @@ async def register(payload: UserCreate, db: DbDep):
 
 
 @router.post("/token", response_model=Token)
-async def login(form: Annotated[OAuth2PasswordRequestForm, Depends()], db: DbDep, request: Request):
+async def login(
+    form: Annotated[OAuth2PasswordRequestForm, Depends()], db: DbDep, request: Request, secret_key: SecretKey
+):
     """Log in with a username and password (sent as form fields, which is
     what the OAuth2 standard and the /docs Authorize button use)."""
     user = await authenticate(db, request, form.username, form.password)
-    return Token(access_token=create_access_token(user))
+    return Token(access_token=create_access_token(user, secret_key))
 
 
 @router.post("/delete-account", status_code=status.HTTP_204_NO_CONTENT)

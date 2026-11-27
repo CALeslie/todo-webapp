@@ -648,3 +648,45 @@ def test_headers_file_is_not_served(anon):
     """src/static/_headers holds Cloudflare's caching rules. Cloudflare never
     serves it, so the local server doesn't either."""
     assert anon.get("/_headers").status_code == 404
+
+
+# --- The secret key on a Worker ----------------------------------------------------
+
+
+class WorkerEnv:
+    """Stands in for a Worker's `env`: secrets arrive with each request."""
+
+    def __init__(self, **values):
+        self.__dict__.update(values)
+
+
+def as_worker(app_, env):
+    """Wrap the app so every request carries `env`, the way Cloudflare's
+    ASGI adapter puts it in request.scope["env"]."""
+
+    async def wrapped(scope, receive, send):
+        scope["env"] = env
+        await app_(scope, receive, send)
+
+    return wrapped
+
+
+def test_worker_signs_tokens_with_its_secret(anon):
+    import jwt
+    from fastapi.testclient import TestClient
+
+    worker = TestClient(as_worker(app, WorkerEnv(SECRET_KEY="worker-secret-0123456789abcdef0123456789")))
+    worker.post("/auth/register", json={"username": "ada", "password": "password123"})
+    token = worker.post("/auth/token", data={"username": "ada", "password": "password123"}).json()["access_token"]
+    assert jwt.decode(token, "worker-secret-0123456789abcdef0123456789", algorithms=["HS256"])["sub"] == "1"
+    assert worker.get("/auth/me", headers={"Authorization": f"Bearer {token}"}).status_code == 200
+
+
+def test_worker_without_secret_says_so(anon):
+    from fastapi.testclient import TestClient
+
+    worker = TestClient(as_worker(app, WorkerEnv()), raise_server_exceptions=False)
+    worker.post("/auth/register", json={"username": "ada", "password": "password123"})
+    response = worker.post("/auth/token", data={"username": "ada", "password": "password123"})
+    assert response.status_code == 500
+    assert "SECRET_KEY" in response.json()["detail"]

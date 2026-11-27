@@ -47,3 +47,27 @@ def test_worker_caches_hashed_assets_for_good():
     rules = (SRC / "static" / "_headers").read_text(encoding="utf-8").splitlines()
     assets = rules.index("/assets/*")
     assert rules[assets + 1].strip() == "Cache-Control: public, max-age=31536000, immutable"
+
+
+def test_app_starts_without_randomness(tmp_path):
+    """Workers forbid randomness while the code loads (it would be frozen
+    into the start-up snapshot and shared by every copy of the Worker).
+    Load the app with randomness switched off, with no SECRET_KEY and no
+    .secret_key file, as on a Worker.
+
+    The libraries are loaded first: locally, fastapi[standard] brings an
+    optional telemetry module (not on the Worker) that uses randomness."""
+    code = (
+        "import os, random, fastapi, fastapi.security, fastapi.staticfiles, jwt, sqlmodel\n"
+        "def no_randomness(n): raise OSError('Randomness is not allowed while a Worker is starting')\n"
+        "os.urandom = random._urandom = no_randomness\n"
+        "os.environ.pop('SECRET_KEY', None)\n"
+        "import sys; sys.path.insert(0, sys.argv[1])\n"
+        "import main; print('started')\n"
+    )
+    result = subprocess.run(
+        [sys.executable, "-I", "-c", code, str(SRC)], cwd=tmp_path, capture_output=True, text=True, timeout=60
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == "started"
+    assert not (tmp_path / ".secret_key").exists()

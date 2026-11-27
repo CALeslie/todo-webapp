@@ -124,9 +124,20 @@ Someone else's to-do returns 404, the same as one that doesn't exist.
 3. Send the token on every to-do request in the header
    `Authorization: Bearer <token>`. The web page does this for you.
 
-Tokens are signed with a secret key. Set the `SECRET_KEY` environment variable
-to choose one; otherwise the app makes a random one and saves it in
-`.secret_key` (ignored by git). Deleting that file logs everyone out.
+Tokens are signed with a secret key. Locally, set the `SECRET_KEY` environment
+variable to choose one; otherwise the app makes a random one on the first
+request and saves it in `.secret_key` (ignored by git). Deleting that file
+logs everyone out.
+
+On a Cloudflare Worker the key must be set as a secret, because every copy of
+the Worker has to sign with the same one (and Workers don't allow the app to
+make random values while it loads):
+
+```powershell
+npx wrangler secret put SECRET_KEY
+```
+
+Without it, logging in on the Worker answers 500 with a message saying so.
 
 To-dos created before accounts existed are given to the **first** user who
 registers.
@@ -235,7 +246,7 @@ cd frontend && npm ci && npm run build
 ```
 
 Not everything works on a Worker yet: the login limits are kept in memory,
-and `SECRET_KEY` must be set as a Worker secret.
+and `SECRET_KEY` must be set as a Worker secret (see "Users and login").
 
 ## Due dates
 
