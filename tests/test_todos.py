@@ -74,6 +74,33 @@ def test_duplicate_username_is_rejected(anon):
     assert response.status_code == 409
 
 
+def test_username_keeps_its_capitalization(anon):
+    response = anon.post("/auth/register", json={"username": "AliceSmith", "password": "password123"})
+    assert response.json()["username"] == "AliceSmith"
+    headers = login_headers(anon, "AliceSmith")
+    assert anon.get("/auth/me", headers=headers).json()["username"] == "AliceSmith"
+
+
+def test_username_differing_only_in_case_is_taken(anon):
+    anon.post("/auth/register", json={"username": "Alice", "password": "password123"})
+    response = anon.post("/auth/register", json={"username": "aLICE", "password": "different1"})
+    assert response.status_code == 409
+
+
+def test_login_ignores_username_case(anon):
+    anon.post("/auth/register", json={"username": "Alice", "password": "password123"})
+    response = anon.post("/auth/token", data={"username": "alice", "password": "password123"})
+    assert response.status_code == 200
+    headers = {"Authorization": f"Bearer {response.json()['access_token']}"}
+    assert anon.get("/auth/me", headers=headers).json()["username"] == "Alice"
+
+
+def test_delete_account_ignores_username_case(anon):
+    anon.post("/auth/register", json={"username": "Alice", "password": "password123"})
+    assert delete_account(anon, "ALICE").status_code == 204
+    assert anon.post("/auth/token", data={"username": "Alice", "password": "password123"}).status_code == 401
+
+
 def test_short_password_is_rejected(anon):
     response = anon.post("/auth/register", json={"username": "alice", "password": "short"})
     assert response.status_code == 422
@@ -496,6 +523,14 @@ def test_me_says_who_is_admin(mod):
     assert client.get("/auth/me", headers=h["ada"]).json()["is_admin"] is True
     me = client.get("/auth/me", headers=h["alice"]).json()
     assert me["is_admin"] is False and me["public_ban_until"] is None
+
+
+def test_make_admin_ignores_username_case(anon, db):
+    from src.make_admin import set_admin
+
+    headers = login_headers(anon, "Ada")
+    assert run_db(set_admin(db, "ada", True))
+    assert anon.get("/auth/me", headers=headers).json()["is_admin"] is True
 
 
 def test_make_admin_reports_unknown_users(db):

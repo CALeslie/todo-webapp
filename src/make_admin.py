@@ -20,9 +20,9 @@ from src.database import LOCAL_DATABASE, Database, SQLiteDatabase, apply_migrati
 
 async def set_admin(db: Database, username: str, is_admin: bool) -> bool:
     """Returns False if there's no such user."""
-    if await db.first("SELECT id FROM user WHERE username = ?", username) is None:
+    if await db.first("SELECT id FROM user WHERE username = ? COLLATE NOCASE", username) is None:
         return False
-    await db.run("UPDATE user SET is_admin = ? WHERE username = ?", is_admin, username)
+    await db.run("UPDATE user SET is_admin = ? WHERE username = ? COLLATE NOCASE", is_admin, username)
     return True
 
 

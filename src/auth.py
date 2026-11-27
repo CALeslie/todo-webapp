@@ -86,9 +86,11 @@ def create_access_token(user: User, secret_key: str) -> str:
 
 
 async def get_user_by(db: Database, column: str, value) -> User | None:
-    """Load one user by "id" or "username", or None if there's no such user."""
+    """Load one user by "id" or "username", or None if there's no such user.
+    Usernames match whatever their capitalization."""
     assert column in ("id", "username")  # never paste anything else into SQL
-    row = await db.first(f"SELECT * FROM user WHERE {column} = ?", value)
+    collate = " COLLATE NOCASE" if column == "username" else ""
+    row = await db.first(f"SELECT * FROM user WHERE {column} = ?{collate}", value)
     return None if row is None else User.model_validate(row)
 
 

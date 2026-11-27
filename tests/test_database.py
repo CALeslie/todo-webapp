@@ -40,9 +40,12 @@ def table_names(conn):
 # --- Migrations -----------------------------------------------------------------
 
 
+ALL_MIGRATIONS = ["0001_initial.sql", "0002_login_failures.sql", "0003_username_nocase.sql"]
+
+
 def test_migrations_create_tables_once():
     db = SQLiteDatabase(":memory:")
-    assert apply_migrations(db) == ["0001_initial.sql", "0002_login_failures.sql"]
+    assert apply_migrations(db) == ALL_MIGRATIONS
     assert apply_migrations(db) == []
     assert {"user", "todo", "notice", "login_failure", "d1_migrations"} <= table_names(db.connection)
 
@@ -81,7 +84,7 @@ def test_existing_sqlmodel_database_opens_intact(tmp_path):
     conn.close()
 
     db = SQLiteDatabase(path)
-    assert apply_migrations(db) == ["0001_initial.sql", "0002_login_failures.sql"]
+    assert apply_migrations(db) == ALL_MIGRATIONS
     row = run(db.first("SELECT * FROM todo"))
     assert row == {
         "title": "Old one", "description": None, "done": 0, "id": 7, "user_id": 1, "position": 3,
@@ -89,6 +92,14 @@ def test_existing_sqlmodel_database_opens_intact(tmp_path):
     }
     assert from_db_datetime(row["due_at"]) == datetime(2026, 12, 1, 19, tzinfo=timezone.utc)
     assert run(db.first("SELECT username FROM user")) == {"username": "ada"}
+    db.close()
+
+
+def test_usernames_are_unique_ignoring_case():
+    db = make_sqlite()
+    run(db.run("INSERT INTO user (username, hashed_password, token_salt) VALUES ('Ada', 'h', 's')"))
+    with pytest.raises(sqlite3.IntegrityError):
+        run(db.run("INSERT INTO user (username, hashed_password, token_salt) VALUES ('ada', 'h', 's')"))
     db.close()
 
 
