@@ -309,3 +309,27 @@ def test_old_registrations_are_deleted(db):
     run(limiter.attempt(db, "5.6.7.8"))
     rows = run(db.all("SELECT * FROM login_failure"))
     assert len(rows) == 1  # only the new one
+
+
+def register_rows(db, address):
+    key = json.dumps(["register", address])
+    return len(run(db.all("SELECT * FROM login_failure WHERE key = ?", key)))
+
+
+def test_registrations_at_the_same_moment_cant_get_round_the_limit(db):
+    """A script sending many registrations at once still gets only 5 through,
+    and the refused ones aren't kept (so they don't make the block longer)."""
+    limiter = RegisterLimiter(clock=Clock())
+
+    async def all_at_once():
+        async def one():
+            try:
+                await limiter.attempt(Interleaved(db), "1.2.3.4")
+            except Exception as error:
+                assert error.status_code == 429
+                return False
+            return True
+        return await asyncio.gather(*(one() for _ in range(20)))
+
+    assert run(all_at_once()).count(True) == MAX_REGISTRATIONS
+    assert register_rows(db, "1.2.3.4") == MAX_REGISTRATIONS

@@ -187,7 +187,8 @@ that header is ignored, because anyone could send it.
 oldest attempt is an hour old. Each new account costs a slow password hash,
 and without a limit a script could make endless accounts, or someone banned
 from public pins could just register a new name. The check runs before the
-password is hashed, so a blocked attempt costs almost nothing. These
+password is hashed, so a blocked attempt costs almost nothing, and like the
+login limit it holds when many registrations arrive at once. These
 attempts live in the same `login_failure` table (keys starting with
 `"register"`); rows are kept for an hour, the longer of the two windows.
 

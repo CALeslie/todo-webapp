@@ -40,12 +40,10 @@ rows written before its own, including those of attempts still running.
 Only the first 5 (or 30) get through. The rest take their rows back out and
 get 429, so the limit holds however many requests arrive together. If the
 password turns out to be right, `succeeded` removes the rows again.
+Registrations work the same way (see `RegisterLimiter.attempt`).
 
 Attempts refused with 429 are not remembered, so retrying while blocked
 doesn't push the end of the block further away.
-
-The registration limit still looks at the count and then writes, so
-registrations sent at the very same moment can get a few past it.
 """
 
 import json
@@ -225,19 +223,43 @@ class RegisterLimiter:
         so a blocked attempt costs almost nothing."""
         now = self._clock()
         key = self._key(address)
-        recent = await db.all(
-            "SELECT failed_at FROM login_failure WHERE key = ? AND failed_at > ?"
-            " ORDER BY failed_at DESC LIMIT ?",
-            key, now - REGISTER_WINDOW_SECONDS, MAX_REGISTRATIONS,
-        )
-        if len(recent) >= MAX_REGISTRATIONS:
-            # Allowed again once the oldest attempt that counts expires.
-            wait = REGISTER_WINDOW_SECONDS - (now - recent[-1]["failed_at"])
+
+        # Already blocked: refuse without writing anything, so the block
+        # isn't made any longer.
+        wait = await self._wait(db, now, key)
+        if wait > 0:
             raise too_many("Too many new accounts from your address.", wait)
-        await db.batch([
-            ("DELETE FROM login_failure WHERE failed_at <= ?", (now - KEEP_SECONDS,)),
-            ("INSERT INTO login_failure (key, failed_at) VALUES (?, ?)", (key, now)),
-        ])
+
+        # Write this attempt down first, then count it together with every
+        # attempt written before it, the same way LoginLimiter.attempt does
+        # (see "Requests sent at the same moment" at the top of this file).
+        await db.run("DELETE FROM login_failure WHERE failed_at <= ?", now - KEEP_SECONDS)
+        row_id = await db.run("INSERT INTO login_failure (key, failed_at) VALUES (?, ?)", key, now)
+        row = await db.first(
+            "SELECT COUNT(*) AS n FROM login_failure WHERE key = ? AND failed_at > ? AND rowid <= ?",
+            key, now - REGISTER_WINDOW_SECONDS, row_id,
+        )
+        if row["n"] > MAX_REGISTRATIONS:
+            # One too many: take this attempt back out (refused attempts
+            # aren't kept) and say when the attempts ahead of it expire.
+            await db.run("DELETE FROM login_failure WHERE rowid = ?", row_id)
+            wait = await self._wait(db, now, key, before_row=row_id)
+            raise too_many("Too many new accounts from your address.", wait or REGISTER_WINDOW_SECONDS)
+
+    @staticmethod
+    async def _wait(db: Database, now: float, key: str, before_row: int | None = None) -> float:
+        """Seconds until this address may register again (0 if it may now).
+        With `before_row`, only attempts written before that row count."""
+        sql = "SELECT failed_at FROM login_failure WHERE key = ? AND failed_at > ?"
+        params = [key, now - REGISTER_WINDOW_SECONDS]
+        if before_row is not None:
+            sql += " AND rowid < ?"
+            params.append(before_row)
+        recent = await db.all(sql + " ORDER BY failed_at DESC LIMIT ?", *params, MAX_REGISTRATIONS)
+        if len(recent) < MAX_REGISTRATIONS:
+            return 0.0
+        # Allowed again once the oldest attempt that counts expires.
+        return REGISTER_WINDOW_SECONDS - (now - recent[-1]["failed_at"])
 
 
 register_limiter = RegisterLimiter()
