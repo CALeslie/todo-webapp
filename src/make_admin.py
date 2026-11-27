@@ -19,10 +19,17 @@ from src.database import LOCAL_DATABASE, Database, SQLiteDatabase, apply_migrati
 
 
 async def set_admin(db: Database, username: str, is_admin: bool) -> bool:
-    """Returns False if there's no such user."""
-    if await db.first("SELECT id FROM user WHERE username = ? COLLATE NOCASE", username) is None:
+    """Returns False if there's no such user. Raises ValueError if the name
+    matches more than one account, which only a database from before
+    migration 0003 can hold: changing them all, or a random one of them,
+    could make the wrong person an admin."""
+    users = await db.all("SELECT id, username FROM user WHERE username = ? COLLATE NOCASE", username)
+    if not users:
         return False
-    await db.run("UPDATE user SET is_admin = ? WHERE username = ? COLLATE NOCASE", is_admin, username)
+    if len(users) > 1:
+        names = ", ".join(sorted(user["username"] for user in users))
+        raise ValueError(f"{username!r} matches more than one account ({names}). Rename all but one first.")
+    await db.run("UPDATE user SET is_admin = ? WHERE id = ?", is_admin, users[0]["id"])
     return True
 
 

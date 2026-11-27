@@ -550,6 +550,25 @@ def test_make_admin_ignores_username_case(anon, db):
     assert anon.get("/auth/me", headers=headers).json()["is_admin"] is True
 
 
+def test_make_admin_refuses_a_name_two_accounts_share(tmp_path):
+    # Only possible before migration 0003, which makes such names unique.
+    import shutil
+
+    from src.database import MIGRATIONS_DIR, SQLiteDatabase, apply_migrations
+    from src.make_admin import set_admin
+
+    for name in ["0001_initial.sql", "0002_login_failures.sql"]:
+        shutil.copy(MIGRATIONS_DIR / name, tmp_path / name)
+    old = SQLiteDatabase(":memory:")
+    apply_migrations(old, tmp_path)
+    run_db(old.run("INSERT INTO user (username, hashed_password, token_salt) VALUES ('Alice', 'h', 's'), ('alice', 'h', 's')"))
+
+    with pytest.raises(ValueError, match="Alice, alice"):
+        run_db(set_admin(old, "ALICE", True))
+    assert run_db(old.all("SELECT username FROM user WHERE is_admin")) == []
+    old.close()
+
+
 def test_make_admin_reports_unknown_users(db):
     from src.make_admin import set_admin
 
