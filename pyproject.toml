@@ -5,7 +5,7 @@
 name = "todo-webapp"
 version = "0.5.0"
 requires-python = ">=3.10"
-dependencies = ["fastapi", "sqlmodel", "pyjwt"]
+dependencies = ["fastapi", "sqlmodel", "pyjwt", "python-multipart"]
 
 [dependency-groups]
 # Cloudflare's tools for running and deploying the Worker (used through `uv`).
