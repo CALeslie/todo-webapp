@@ -347,6 +347,90 @@ def test_cannot_make_someone_elses_todo_public(anon):
     assert anon.get("/pins/public", headers=alice).json() == []
 
 
+# --- Limits on to-dos and pins ----------------------------------------------------
+
+
+def add_rows(db, username, count, pinned=False, public=False):
+    """Put `count` to-dos straight into the database for one user. Much
+    faster than sending hundreds of requests through the API."""
+    user_id = run_db(db.first("SELECT id FROM user WHERE username = ?", username))["id"]
+    top = run_db(db.first("SELECT max(position) AS top FROM todo WHERE user_id = ?", user_id))["top"]
+    start = 0 if top is None else top + 1
+    lat, lng = (1, 2) if pinned else (None, None)
+    run_db(db.batch([
+        ("INSERT INTO todo (title, done, latitude, longitude, is_public, user_id, position)"
+         " VALUES (?, ?, ?, ?, ?, ?, ?)", (f"Row {i}", False, lat, lng, public, user_id, start + i))
+        for i in range(count)
+    ]))
+
+
+def test_users_can_have_at_most_100_todos(client, db):
+    add_rows(db, "alice", 100)
+    response = client.post("/todos", json={"title": "One too many"})
+    assert response.status_code == 403
+    assert "100 to-dos" in response.json()["detail"]
+    # Deleting one makes room again.
+    client.delete("/todos/1")
+    assert client.post("/todos", json={"title": "Fits now"}).status_code == 201
+
+
+def test_users_can_have_at_most_20_pins_when_creating(client, db):
+    add_rows(db, "alice", 20, pinned=True)
+    response = client.post("/todos", json={"title": "Pin 21", "latitude": 3, "longitude": 4})
+    assert response.status_code == 403
+    assert "20 pins" in response.json()["detail"]
+    # A to-do without a location still fits.
+    assert client.post("/todos", json={"title": "No pin"}).status_code == 201
+
+
+def test_users_can_have_at_most_20_pins_when_pinning(client, db):
+    add_rows(db, "alice", 20, pinned=True)
+    unpinned = client.post("/todos", json={"title": "Bank"}).json()["id"]
+    response = client.patch(f"/todos/{unpinned}", json={"latitude": 3, "longitude": 4})
+    assert response.status_code == 403
+    assert client.get(f"/todos/{unpinned}").json()["latitude"] is None
+    # Moving or editing a pin you already have is fine at the limit.
+    assert client.patch("/todos/1", json={"latitude": 5, "longitude": 6}).status_code == 200
+    assert client.patch("/todos/1", json={"title": "Renamed"}).status_code == 200
+    # Removing one pin frees a place for another.
+    client.patch("/todos/1", json={"latitude": None, "longitude": None})
+    assert client.patch(f"/todos/{unpinned}", json={"latitude": 3, "longitude": 4}).status_code == 200
+
+
+def test_users_can_have_at_most_10_public_pins(client, db):
+    add_rows(db, "alice", 10, pinned=True, public=True)
+    response = client.post("/todos", json={"title": "Public 11", "latitude": 3, "longitude": 4, "is_public": True})
+    assert response.status_code == 403
+    assert "10 public pins" in response.json()["detail"]
+    # A private pin still fits, but can't be made public...
+    private = client.post("/todos", json={"title": "Private", "latitude": 3, "longitude": 4}).json()["id"]
+    assert client.patch(f"/todos/{private}", json={"is_public": True}).status_code == 403
+    # ...while the public ones can still be edited.
+    assert client.patch("/todos/1", json={"title": "Renamed"}).status_code == 200
+    # Making one private frees a place.
+    client.patch("/todos/1", json={"is_public": False})
+    assert client.patch(f"/todos/{private}", json={"is_public": True}).status_code == 200
+
+
+def test_limits_are_per_user(anon, db):
+    alice = login_headers(anon, "alice")
+    bob = login_headers(anon, "bob")
+    add_rows(db, "alice", 100)
+    assert anon.post("/todos", json={"title": "Alice"}, headers=alice).status_code == 403
+    body = {"title": "Bob", "latitude": 1, "longitude": 2, "is_public": True}
+    assert anon.post("/todos", json=body, headers=bob).status_code == 201
+
+
+def test_public_pins_list_is_capped_to_the_newest_1000(client, db):
+    # Straight into the database, past every per-user limit, to fill the map.
+    add_rows(db, "alice", 1005, pinned=True, public=True)
+    pins = client.get("/pins/public").json()
+    ids = [p["id"] for p in pins]
+    assert len(ids) == 1000
+    # The newest 1000 (the 5 oldest are left out), still oldest first.
+    assert ids == list(range(6, 1006))
+
+
 # --- Admins, removed pins and notices -------------------------------------------
 
 

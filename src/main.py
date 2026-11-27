@@ -49,6 +49,26 @@ app.include_router(auth_router)
 app.include_router(moderation_router)
 
 
+# --- Limits -------------------------------------------------------------------
+#
+# Without these, one account could create tens of thousands of public pins,
+# and every user's page would have to download and draw all of them. On
+# Cloudflare's free plan a request only gets about 10 ms of CPU time, so a
+# list that big would also start to fail.
+
+# Per user. Going over any of these is a 403 with a message saying which.
+MAX_TODOS_PER_USER = 100  # all of your to-dos, pinned or not
+MAX_PINS_PER_USER = 20  # to-dos with a location, public or private
+MAX_PUBLIC_PINS_PER_USER = 10  # pins everyone can see
+
+# GET /pins/public sends at most this many: the newest ones (by id).
+MAX_PUBLIC_PINS = 1000
+
+# The web page asks for GET /todos?limit=1000. That's far above
+# MAX_TODOS_PER_USER, so it always gets every one of your to-dos.
+# Keep MAX_TODOS_PER_USER at or below 1000 so that stays true.
+
+
 @app.exception_handler(RequestValidationError)
 async def validation_error(request: Request, exc: RequestValidationError):
     """The usual 422 reply, made safe for every input.
@@ -135,6 +155,43 @@ def check_location(todo: TodoCreate | Todo, user: User) -> None:
         )
 
 
+async def count_todos(db: Database, user: User, condition: str = "", skip_id: int | None = None) -> int:
+    """How many to-dos the user has, optionally only those matching
+    `condition` (a fixed piece of SQL, never from a request). `skip_id`
+    leaves one to-do out of the count: the one being changed."""
+    sql, params = "SELECT count(*) AS n FROM todo WHERE user_id = ?", [user.id]
+    if condition:
+        sql += f" AND {condition}"
+    if skip_id is not None:
+        sql += " AND id != ?"
+        params.append(skip_id)
+    return (await db.first(sql, *params))["n"]
+
+
+async def check_pin_limits(db: Database, todo: TodoCreate | Todo, user: User, before: Todo | None = None) -> None:
+    """Stop the user going over MAX_PINS_PER_USER or MAX_PUBLIC_PINS_PER_USER.
+
+    `todo` is the to-do as it will be saved; `before` is how it was, for an
+    edit (None for a new to-do). Only a to-do that is *becoming* a pin (or
+    public) is counted, so moving or renaming one you already have always
+    works, even right at the limit."""
+    skip_id = None if before is None else before.id
+    becomes_pin = todo.latitude is not None and (before is None or before.latitude is None)
+    if becomes_pin and await count_todos(db, user, "latitude IS NOT NULL", skip_id) >= MAX_PINS_PER_USER:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=f"You can have at most {MAX_PINS_PER_USER} pins at a time. "
+            "Remove a location from one to add another.",
+        )
+    becomes_public = todo.is_public and (before is None or not before.is_public)
+    if becomes_public and await count_todos(db, user, "is_public = 1", skip_id) >= MAX_PUBLIC_PINS_PER_USER:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=f"You can have at most {MAX_PUBLIC_PINS_PER_USER} public pins at a time. "
+            "Make one private to make another public.",
+        )
+
+
 # The todo table's columns, apart from id, which the database assigns.
 # They're pasted into SQL, so they're fixed here and never come from a request.
 EDITABLE_COLUMNS = ["title", "description", "done", "latitude", "longitude", "due_at", "is_public"]
@@ -217,10 +274,18 @@ async def reorder_todos(payload: TodoOrder, db: DbDep, user: CurrentUser):
 
 @app.get("/pins/public", response_model=list[PublicPin], tags=["map"])
 async def public_pins(db: DbDep, user: CurrentUser):
-    """Every user's public pins (yours included), with who posted each one."""
+    """Every user's public pins (yours included), with who posted each one.
+
+    At most the newest 1000 (by id), oldest first, so the reply stays small
+    however many pins there are."""
+    # The inner query picks the newest MAX_PUBLIC_PINS (highest ids first);
+    # the outer one puts them back in oldest-first order for the page.
     rows = await db.all(
-        "SELECT todo.*, user.username FROM todo JOIN user ON todo.user_id = user.id"
-        " WHERE todo.is_public = 1 AND todo.latitude IS NOT NULL ORDER BY todo.id"
+        "SELECT * FROM ("
+        " SELECT todo.*, user.username FROM todo JOIN user ON todo.user_id = user.id"
+        " WHERE todo.is_public = 1 AND todo.latitude IS NOT NULL ORDER BY todo.id DESC LIMIT ?"
+        ") ORDER BY id",
+        MAX_PUBLIC_PINS,
     )
     return [PublicPin.model_validate(row) for row in rows]
 
@@ -234,10 +299,17 @@ async def read_todo(todo_id: int, db: DbDep, user: CurrentUser):
 @app.post("/todos", response_model=TodoPublic, status_code=status.HTTP_201_CREATED, tags=["todos"])
 async def create_todo(payload: TodoCreate, db: DbDep, user: CurrentUser):
     """Create a new to-do owned by you, at the end of your list.
-    Returns 201 Created with the new item."""
+    Returns 201 Created with the new item, or 403 if you're at one of the
+    limits (see MAX_TODOS_PER_USER and the others near the top)."""
+    if await count_todos(db, user) >= MAX_TODOS_PER_USER:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=f"You can have at most {MAX_TODOS_PER_USER} to-dos. Delete one to add another.",
+        )
+    check_location(payload, user)
+    await check_pin_limits(db, payload, user)
     last = (await db.first("SELECT max(position) AS last FROM todo WHERE user_id = ?", user.id))["last"]
     position = 0 if last is None else last + 1
-    check_location(payload, user)
     todo = Todo.model_validate(payload, update={"user_id": user.id, "position": position})
     columns = ", ".join(TODO_COLUMNS)
     marks = ", ".join("?" for _ in TODO_COLUMNS)
@@ -256,6 +328,7 @@ async def update_todo(todo_id: int, payload: TodoUpdate, db: DbDep, user: Curren
     send both as `null` (that also makes it private again). Send `due_at` as
     `null` to remove the date."""
     todo = await get_todo_or_404(db, todo_id, user)
+    before = todo.model_copy()  # how it was, for check_pin_limits
     changes = payload.model_dump(exclude_unset=True)
     if changes.get("is_public", False) is None:
         del changes["is_public"]  # null means "leave it as it is" here
@@ -265,6 +338,7 @@ async def update_todo(todo_id: int, payload: TodoUpdate, db: DbDep, user: Curren
         # suddenly show it to everyone.
         todo.is_public = False
     check_location(todo, user)  # checks the result, so sending just one half fails
+    await check_pin_limits(db, todo, user, before)
     settings = ", ".join(f"{column} = ?" for column in EDITABLE_COLUMNS)
     await db.run(
         f"UPDATE todo SET {settings} WHERE id = ?", *(getattr(todo, column) for column in EDITABLE_COLUMNS), todo.id
