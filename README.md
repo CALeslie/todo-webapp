@@ -31,12 +31,14 @@ todo-webapp/
 │       ├── styles.css   # how it looks
 │       └── components/  # AuthView, TodoApp, TodoTable, MapPanel, dialogs
 ├── migrations/      # the tables, as SQL (see "The database")
-│   └── 0001_initial.sql
+│   ├── 0001_initial.sql
+│   └── 0002_login_failures.sql
 ├── tests/
 │   ├── conftest.py      # the in-memory test database
 │   ├── fake_d1.py       # a stand-in for D1, for testing
 │   ├── test_database.py
 │   ├── test_todos.py
+│   ├── test_ratelimit.py
 │   └── test_passwords.py
 ├── requirements-local.txt  # exact package versions for running locally
 ├── pyproject.toml   # test settings, and the Worker's package list
@@ -164,8 +166,14 @@ logins** from one address across all usernames, within 15 minutes, further
 attempts get **429 Too Many Requests** (with a `Retry-After` header) until
 the oldest failures are 15 minutes old. That includes the right password.
 A successful login clears the count for that username and address. Account
-deletion is guarded by the same limit. The counts live in memory
-([src/ratelimit.py](src/ratelimit.py)), so they reset when the server restarts.
+deletion is guarded by the same limit.
+
+Failed attempts are stored in the database (the `login_failure` table; see
+[src/ratelimit.py](src/ratelimit.py)), not in memory. A Cloudflare Worker
+runs as many separate copies that share no memory and can be stopped at any
+time, so only the database gives every copy the same count. On a Worker the
+visitor's address comes from Cloudflare's `CF-Connecting-IP` header; locally
+that header is ignored, because anyone could send it.
 
 ### Deleting an account
 
@@ -245,8 +253,7 @@ command has to install the page's packages first:
 cd frontend && npm ci && npm run build
 ```
 
-Not everything works on a Worker yet: the login limits are kept in memory,
-and `SECRET_KEY` must be set as a Worker secret (see "Users and login").
+`SECRET_KEY` must be set as a Worker secret (see "Users and login").
 
 ## Due dates
 

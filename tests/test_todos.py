@@ -11,7 +11,6 @@ import pytest
 
 from src.main import app
 from tests.conftest import run_db
-from src.ratelimit import login_limiter
 
 
 def login_headers(client, username, password="password123"):
@@ -590,19 +589,14 @@ def test_one_address_cant_try_many_accounts(anon):
     assert bad_login(anon, "someone-new").status_code == 429
 
 
-def test_blocks_expire():
-    from src.ratelimit import MAX_PER_ACCOUNT, WINDOW_SECONDS, LoginLimiter
-
-    now = [1000.0]
-    limiter = LoginLimiter(clock=lambda: now[0])
-    for _ in range(MAX_PER_ACCOUNT):
-        limiter.failed("1.2.3.4", "alice")
-    with pytest.raises(Exception) as blocked:
-        limiter.check("1.2.3.4", "alice")
-    assert blocked.value.status_code == 429
-    limiter.check("5.6.7.8", "alice")  # a different address isn't blocked
-    now[0] += WINDOW_SECONDS
-    limiter.check("1.2.3.4", "alice")  # the failures have expired
+def test_local_server_ignores_a_made_up_address_header(anon):
+    """Only Cloudflare sets CF-Connecting-IP. Without Cloudflare in front,
+    anyone could send it, so a local server must not believe it."""
+    anon.post("/auth/register", json={"username": "alice", "password": "password123"})
+    for i in range(5):
+        anon.post("/auth/token", data={"username": "alice", "password": "wrong-password"},
+                  headers={"CF-Connecting-IP": f"10.0.0.{i}"})
+    assert bad_login(anon).status_code == 429
 
 
 # --- The web page -------------------------------------------------------------
@@ -666,6 +660,7 @@ def as_worker(app_, env):
 
     async def wrapped(scope, receive, send):
         scope["env"] = env
+        scope.pop("client", None)  # the adapter doesn't say who the visitor is
         await app_(scope, receive, send)
 
     return wrapped
@@ -690,3 +685,22 @@ def test_worker_without_secret_says_so(anon):
     response = worker.post("/auth/token", data={"username": "ada", "password": "password123"})
     assert response.status_code == 500
     assert "SECRET_KEY" in response.json()["detail"]
+
+
+def worker_login(worker, address, password="wrong-password"):
+    return worker.post("/auth/token", data={"username": "ada", "password": password},
+                       headers={"CF-Connecting-IP": address})
+
+
+def test_worker_tells_visitors_apart_by_their_address(anon):
+    """On a Worker the visitor's address only arrives in Cloudflare's
+    CF-Connecting-IP header. Without it, everyone would share one count, and
+    a stranger's wrong guesses would lock out the real user."""
+    from fastapi.testclient import TestClient
+
+    worker = TestClient(as_worker(app, WorkerEnv(SECRET_KEY="worker-secret-0123456789abcdef0123456789")))
+    worker.post("/auth/register", json={"username": "ada", "password": "password123"})
+    for _ in range(5):
+        assert worker_login(worker, "203.0.113.9").status_code == 401
+    assert worker_login(worker, "203.0.113.9").status_code == 429      # the guesser is blocked
+    assert worker_login(worker, "198.51.100.7", "password123").status_code == 200  # ada isn't

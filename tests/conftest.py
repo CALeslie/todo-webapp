@@ -8,7 +8,6 @@ from fastapi.testclient import TestClient
 from src import database
 from src.database import SQLiteDatabase, apply_migrations, get_db
 from src.main import app
-from src.ratelimit import login_limiter
 
 
 @pytest.fixture(autouse=True)
@@ -43,7 +42,5 @@ def anon(db):
 
     # Swap the real database dependency for the test one.
     app.dependency_overrides[get_db] = get_test_db
-    login_limiter.reset()  # each test starts with no failed logins remembered
     yield TestClient(app)
     app.dependency_overrides.clear()
-    login_limiter.reset()

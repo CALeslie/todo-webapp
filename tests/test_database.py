@@ -42,9 +42,9 @@ def table_names(conn):
 
 def test_migrations_create_tables_once():
     db = SQLiteDatabase(":memory:")
-    assert apply_migrations(db) == ["0001_initial.sql"]
+    assert apply_migrations(db) == ["0001_initial.sql", "0002_login_failures.sql"]
     assert apply_migrations(db) == []
-    assert {"user", "todo", "notice", "d1_migrations"} <= table_names(db.connection)
+    assert {"user", "todo", "notice", "login_failure", "d1_migrations"} <= table_names(db.connection)
 
 
 # How SQLModel made todos.db: the first tables, then columns added later.
@@ -81,7 +81,7 @@ def test_existing_sqlmodel_database_opens_intact(tmp_path):
     conn.close()
 
     db = SQLiteDatabase(path)
-    assert apply_migrations(db) == ["0001_initial.sql"]
+    assert apply_migrations(db) == ["0001_initial.sql", "0002_login_failures.sql"]
     row = run(db.first("SELECT * FROM todo"))
     assert row == {
         "title": "Old one", "description": None, "done": 0, "id": 7, "user_id": 1, "position": 3,

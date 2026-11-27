@@ -28,7 +28,7 @@ from fastapi.security import OAuth2PasswordBearer, OAuth2PasswordRequestForm
 from src import passwords
 from src.database import Database, DbDep
 from src.models import AccountDeletion, Me, Token, User, UserCreate, UserPublic
-from src.ratelimit import login_limiter
+from src.ratelimit import client_address, login_limiter
 
 ALGORITHM = "HS256"
 ACCESS_TOKEN_EXPIRE = timedelta(days=1)
@@ -116,18 +116,18 @@ async def authenticate(db: Database, request: Request, username: str, password: 
     """Check a username and password. Returns the user, or replies 401.
     Replies 429 instead after too many recent failures (see src/ratelimit.py).
     A user whose hash uses an older scheme gets a new one (see passwords.py)."""
-    address = request.client.host if request.client else "unknown"
-    login_limiter.check(address, username)
+    address = client_address(request)
+    await login_limiter.check(db, address, username)
     user = await get_user_by(db, "username", username)
     hashed = user.hashed_password if user else passwords.DUMMY_HASH
     if not await passwords.verify_password(password, hashed) or user is None:
-        login_limiter.failed(address, username)
+        await login_limiter.failed(db, address, username)
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Wrong username or password",
             headers={"WWW-Authenticate": "Bearer"},
         )
-    login_limiter.succeeded(address, username)
+    await login_limiter.succeeded(db, address, username)
     if passwords.needs_rehash(user.hashed_password):
         user.hashed_password = await passwords.hash_password(password)
         await db.run("UPDATE user SET hashed_password = ? WHERE id = ?", user.hashed_password, user.id)
