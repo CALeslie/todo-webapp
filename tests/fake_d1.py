@@ -23,6 +23,12 @@ the real runtime; running the Worker (`uv run pywrangler dev`) does that.
 
 import sqlite3
 
+# Real D1 refuses any single query that binds more than 100 values (the ?
+# marks), even though local SQLite allows thousands. The stand-in enforces
+# the same limit, so a query that would fail on Cloudflare fails here too.
+# See https://developers.cloudflare.com/d1/platform/limits/
+MAX_BOUND_PARAMETERS = 100
+
 
 class _Statement:
     def __init__(self, conn: sqlite3.Connection, sql: str, params: tuple = ()):
@@ -32,6 +38,9 @@ class _Statement:
         return _Statement(self._conn, self.sql, params)
 
     def _execute(self):
+        if len(self.params) > MAX_BOUND_PARAMETERS:
+            # Roughly the error D1 itself gives for this.
+            raise sqlite3.OperationalError(f"D1_ERROR: too many SQL variables ({len(self.params)} bound)")
         return self._conn.execute(self.sql, self.params)
 
     @staticmethod
