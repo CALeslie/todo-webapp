@@ -1,0 +1,20 @@
+// Only for applying migrations to the PREVIEW database, never for deploying.
+// Wrangler's `d1 migrations apply` only looks at the top-level d1_databases,
+// not the "previews" block in wrangler.jsonc, so this file points it at the
+// preview database instead:
+//
+//     npx wrangler d1 migrations apply PREVIEW_DB --remote --config wrangler.preview-migrations.jsonc
+//
+// database_name and database_id must match "previews" in wrangler.jsonc, and
+// must never be the production database (tests/test_wrangler_config.py checks).
+{
+	"name": "todo-webapp-preview-migrations",
+	"d1_databases": [
+		{
+			"binding": "PREVIEW_DB",
+			"database_name": "todo-webapp-preview",
+			"database_id": "86f21d98-f731-4792-b693-10e60f14fd75",
+			"migrations_dir": "migrations"
+		}
+	]
+}

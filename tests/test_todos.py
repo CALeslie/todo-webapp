@@ -9,8 +9,10 @@ import re
 
 import pytest
 
+from src.database import D1Database, SQLiteDatabase, apply_migrations, get_db
 from src.main import app
 from tests.conftest import run_db
+from tests.fake_d1 import FakeD1Binding
 
 
 def login_headers(client, username, password="password123"):
@@ -235,6 +237,45 @@ def test_cannot_reorder_someone_elses_todos(anon):
     anon.post("/todos", json={"title": "A2"}, headers=alice)
     response = anon.put("/todos/order", json={"ids": [2, 1]}, headers=bob)
     assert response.status_code == 404
+
+
+@pytest.fixture
+def d1_client(anon):
+    """Like `client`, but the app talks to the D1 stand-in (tests/fake_d1.py)
+    instead of plain SQLite, so D1's limits apply, like on Cloudflare."""
+    local = SQLiteDatabase(":memory:")
+    apply_migrations(local)
+
+    async def get_d1_db():
+        yield D1Database(FakeD1Binding(local.connection))
+
+    app.dependency_overrides[get_db] = get_d1_db  # replaces anon's SQLite one
+    anon.headers.update(login_headers(anon, "alice"))
+    yield anon
+    local.close()
+
+
+def test_reorder_many_todos_on_d1(d1_client):
+    """D1 allows at most 100 bound values per query. Reordering a full list
+    (MAX_TODOS_PER_USER to-dos, plus the user's id makes 101 values if each
+    id got its own ?) must still work, so the endpoint can't send one ? per id."""
+    from src.main import MAX_TODOS_PER_USER
+
+    count = MAX_TODOS_PER_USER
+    for n in range(count):
+        assert d1_client.post("/todos", json={"title": f"T{n}"}).status_code == 201
+    ids = list(range(count, 0, -1))  # reverse the whole list
+    assert d1_client.put("/todos/order", json={"ids": ids}).status_code == 204
+    assert titles(d1_client, limit=1000) == [f"T{n}" for n in range(count - 1, -1, -1)]
+
+    # The checks still work with a long list: a missing id is a 404.
+    assert d1_client.put("/todos/order", json={"ids": ids + [999]}).status_code == 404
+
+
+def test_reorder_rejects_too_many_ids(client):
+    """More ids than anyone could have on one page is refused up front."""
+    response = client.put("/todos/order", json={"ids": list(range(1, 1002))})
+    assert response.status_code == 422
 
 
 # --- Map pins -------------------------------------------------------------------
@@ -673,6 +714,29 @@ def test_one_address_cant_try_many_accounts(anon):
     assert bad_login(anon, "someone-new").status_code == 429
 
 
+def test_parallel_guesses_cant_get_round_the_limit(anon):
+    """Many wrong guesses sent at the same moment still get only 5 real
+    password checks; the rest are refused with 429. httpx.AsyncClient sends
+    them all at once to the app (TestClient can only send one at a time)."""
+    import asyncio
+
+    import httpx
+
+    anon.post("/auth/register", json={"username": "alice", "password": "password123"})
+
+    async def guess_all_at_once():
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            return await asyncio.gather(*(
+                client.post("/auth/token", data={"username": "alice", "password": "wrong-password"})
+                for _ in range(20)
+            ))
+
+    codes = [response.status_code for response in asyncio.run(guess_all_at_once())]
+    assert codes.count(401) == 5
+    assert codes.count(429) == 15
+
+
 def test_local_server_ignores_a_made_up_address_header(anon):
     """Only Cloudflare sets CF-Connecting-IP. Without Cloudflare in front,
     anyone could send it, so a local server must not believe it."""
@@ -681,6 +745,56 @@ def test_local_server_ignores_a_made_up_address_header(anon):
         anon.post("/auth/token", data={"username": "alice", "password": "wrong-password"},
                   headers={"CF-Connecting-IP": f"10.0.0.{i}"})
     assert bad_login(anon).status_code == 429
+
+
+# --- Registration rate limiting -------------------------------------------------
+
+
+def register(client, username, **kwargs):
+    return client.post("/auth/register", json={"username": username, "password": "password123"}, **kwargs)
+
+
+def test_too_many_registrations_are_blocked(anon):
+    assert register(anon, "alice").status_code == 201
+    assert register(anon, "alice").status_code == 409  # a refused one still counts
+    for i in range(3):
+        assert register(anon, f"user{i}").status_code == 201
+    blocked = register(anon, "one-too-many")
+    assert blocked.status_code == 429
+    assert "Too many new accounts" in blocked.json()["detail"]
+    assert "Try again in 60 minutes" in blocked.json()["detail"]
+    assert int(blocked.headers["Retry-After"]) > 0
+    # Logging in to the accounts already made still works.
+    assert anon.post("/auth/token", data={"username": "alice", "password": "password123"}).status_code == 200
+
+
+def test_blocked_registration_doesnt_hash_the_password(anon, monkeypatch):
+    """Hashing is the expensive part, so the limit is checked before it."""
+    from src import passwords
+
+    hashed = []
+    real_hash = passwords.hash_password
+
+    async def counting_hash(password):
+        hashed.append(password)
+        return await real_hash(password)
+
+    monkeypatch.setattr(passwords, "hash_password", counting_hash)
+    for i in range(5):
+        register(anon, f"user{i}")
+    assert len(hashed) == 5
+    assert register(anon, "one-too-many").status_code == 429
+    assert len(hashed) == 5  # no hash for the refused attempt
+
+
+def test_worker_limits_registrations_per_visitor(anon):
+    from fastapi.testclient import TestClient
+
+    worker = TestClient(as_worker(app, WorkerEnv(SECRET_KEY="worker-secret-0123456789abcdef0123456789")))
+    for i in range(5):
+        assert register(worker, f"bot{i}", headers={"CF-Connecting-IP": "203.0.113.9"}).status_code == 201
+    assert register(worker, "bot5", headers={"CF-Connecting-IP": "203.0.113.9"}).status_code == 429
+    assert register(worker, "ada", headers={"CF-Connecting-IP": "198.51.100.7"}).status_code == 201
 
 
 # --- The web page -------------------------------------------------------------

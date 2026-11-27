@@ -251,22 +251,28 @@ async def reorder_todos(payload: TodoOrder, db: DbDep, user: CurrentUser):
     if len(set(ids)) != len(ids):
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, detail="Each id may appear only once")
 
-    marks = ", ".join("?" for _ in ids)  # one ? per id
-    todos = await db.all(f"SELECT id, position FROM todo WHERE user_id = ? AND id IN ({marks})", user.id, *ids)
-    if len(todos) != len(ids):  # some ids are missing or belong to someone else
-        found = {todo["id"] for todo in todos}
-        missing = [i for i in ids if i not in found]
+    # Load the place of every one of this user's to-dos, then pick out the
+    # ones we were sent here in Python. Why not `AND id IN (?, ?, ...)` with
+    # one ? per id? Cloudflare D1 refuses any query with more than 100 ?
+    # values, so that would break for anyone reordering 100+ to-dos. This
+    # query always has exactly one ?, however long the list is.
+    rows = await db.all("SELECT id, position FROM todo WHERE user_id = ?", user.id)
+    position_of = {row["id"]: row["position"] for row in rows}  # id -> place
+    missing = [i for i in ids if i not in position_of]  # not there, or someone else's
+    if missing:
         raise HTTPException(status.HTTP_404_NOT_FOUND, detail=f"To-do {missing[0]} not found")
 
     # Take the places these to-dos already use, then hand them out again in
     # the new order: the first id gets the smallest place, and so on.
-    places = sorted(todo["position"] for todo in todos)
+    places = sorted(position_of[i] for i in ids)
     if len(set(places)) != len(places):
         # Two share a place (e.g. right after an upgrade): make them distinct
         # by moving this group after everything else in the list.
         top = (await db.first("SELECT max(position) AS top FROM todo WHERE user_id = ?", user.id))["top"]
         places = list(range(top + 1, top + 1 + len(ids)))
     # All or nothing, so a failure can't leave the list half reordered.
+    # Each UPDATE binds just 2 values, and D1 counts the whole batch as one
+    # query, so this stays within D1's limits for any list size.
     await db.batch([
         ("UPDATE todo SET position = ? WHERE id = ?", (place, todo_id)) for todo_id, place in zip(ids, places)
     ])

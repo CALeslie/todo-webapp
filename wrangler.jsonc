@@ -22,11 +22,28 @@
 			// The app reaches the database as env.DB (see src/database.py).
 			"binding": "DB",
 			"database_name": "todo-webapp",
-			// A placeholder until the database exists. Create it with
-			//     npx wrangler d1 create todo-webapp
-			// and paste the database_id it prints here.
+			// The PRODUCTION database (made with `npx wrangler d1 create todo-webapp`).
+			// Previews must never use it: see "previews" below.
 			"database_id": "7f72c1e8-b59c-4465-8141-e818660a87f8",
 			"migrations_dir": "migrations"
 		},
-	]
+	],
+	// Previews: the test copies Cloudflare builds for branches other than the
+	// production one (`npx wrangler preview`). They share compatibility_date,
+	// compatibility_flags and assets with the settings above, but NOT the
+	// bindings, so each binding the app uses is repeated here, pointing at a
+	// SEPARATE database.
+	// Never put the production database_id here: a preview would then read
+	// and change real users' data. tests/test_wrangler_config.py checks this.
+	"previews": {
+		"d1_databases": [
+			{
+				"binding": "DB",
+				"database_name": "todo-webapp-preview",
+				// Made with `npx wrangler d1 create todo-webapp-preview`.
+				// Its tables come from wrangler.preview-migrations.jsonc.
+				"database_id": "86f21d98-f731-4792-b693-10e60f14fd75"
+			}
+		]
+	}
 }

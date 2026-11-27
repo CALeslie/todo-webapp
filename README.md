@@ -39,10 +39,12 @@ todo-webapp/
 │   ├── test_database.py
 │   ├── test_todos.py
 │   ├── test_ratelimit.py
-│   └── test_passwords.py
+│   ├── test_passwords.py
+│   └── test_wrangler_config.py  # previews never use the production database
 ├── requirements-local.txt  # exact package versions for running locally
 ├── pyproject.toml   # test settings, and the Worker's package list
 ├── wrangler.jsonc   # Cloudflare Worker settings: the D1 database
+├── wrangler.preview-migrations.jsonc  # only for migrating the preview database
 ├── todos.db         # created the first time you run the server
 └── README.md
 ```
@@ -166,7 +168,13 @@ logins** from one address across all usernames, within 15 minutes, further
 attempts get **429 Too Many Requests** (with a `Retry-After` header) until
 the oldest failures are 15 minutes old. That includes the right password.
 A successful login clears the count for that username and address. Account
-deletion is guarded by the same limit.
+deletion is guarded by the same limit. Attempts refused with 429 aren't
+counted, so retrying while blocked doesn't make the block longer.
+
+The limit holds even when many guesses arrive at the same moment. Each
+attempt is written down as a failure *before* its (slow) password check, and
+only the first 5 (or 30) written get checked; the rest get 429. If the
+password was right, the attempt is taken back out.
 
 Failed attempts are stored in the database (the `login_failure` table; see
 [src/ratelimit.py](src/ratelimit.py)), not in memory. A Cloudflare Worker
@@ -174,6 +182,23 @@ runs as many separate copies that share no memory and can be stopped at any
 time, so only the database gives every copy the same count. On a Worker the
 visitor's address comes from Cloudflare's `CF-Connecting-IP` header; locally
 that header is ignored, because anyone could send it.
+
+**Registering** is limited too: at most **5 attempts per address per hour**
+(whether they make an account or not, e.g. a taken username), after which
+`POST /auth/register` returns **429** with a `Retry-After` header until the
+oldest attempt is an hour old. Each new account costs a slow password hash,
+and without a limit a script could make endless accounts, or someone banned
+from public pins could just register a new name. The check runs before the
+password is hashed, so a blocked attempt costs almost nothing, and like the
+login limit it holds when many registrations arrive at once. These
+attempts live in the same `login_failure` table (keys starting with
+`"register"`); rows are kept for an hour, the longer of the two windows.
+
+An extra layer worth adding: a **rate limiting rule** in the Cloudflare
+dashboard (Security → WAF → Rate limiting rules) for paths starting with
+`/auth/`. Cloudflare then turns away floods before they reach the Worker at
+all, so they don't use up its CPU time. The limits in the app still apply
+either way.
 
 ### Deleting an account
 
@@ -226,14 +251,13 @@ npx wrangler d1 migrations apply todo-webapp --remote
 ### Running on Cloudflare Workers
 
 [wrangler.jsonc](wrangler.jsonc) sets up the Worker and gives it the D1
-database as `env.DB`. Its `database_id` is a placeholder until you create the
-database:
+database as `env.DB`. The database was made with:
 
 ```powershell
 npx wrangler d1 create todo-webapp
 ```
 
-Paste the id it prints into `wrangler.jsonc`, apply the migrations (above),
+and its id is in `wrangler.jsonc`. Apply the migrations (above),
 and run the Worker on your computer with a local copy of D1 (this needs
 [uv](https://docs.astral.sh/uv/)):
 
@@ -254,6 +278,40 @@ cd frontend && npm ci && npm run build
 ```
 
 `SECRET_KEY` must be set as a Worker secret (see "Users and login").
+
+### Previews of other branches
+
+When you push a branch other than the production one, Cloudflare builds a
+**Preview** of it (`npx wrangler preview`) with its own URL. Previews don't
+share the production Worker's bindings or secrets: they use the `previews`
+block in `wrangler.jsonc`, which points `env.DB` at a **separate database**,
+`todo-webapp-preview`. Previews must never use the production database
+(they'd read and change real users' data);
+[tests/test_wrangler_config.py](tests/test_wrangler_config.py) fails if
+anyone points them at it.
+
+When a migration is added, apply it to the preview database too. Wrangler
+only reads the top-level database in a config file, so
+[wrangler.preview-migrations.jsonc](wrangler.preview-migrations.jsonc) exists
+just for this:
+
+```powershell
+npx wrangler d1 migrations apply PREVIEW_DB --remote --config wrangler.preview-migrations.jsonc
+```
+
+Previews need their own `SECRET_KEY`. Use a different value from
+production, so a login token from a preview never works on the real site.
+This sets it for every Preview created from now on:
+
+```powershell
+npx wrangler preview base-config secret put SECRET_KEY
+```
+
+A Preview that already exists keeps the secrets it was made with; set one
+for it with `npx wrangler preview secret put SECRET_KEY --name <branch>`.
+
+All previews share the one preview database, so test accounts and to-dos
+made on one branch's preview show up on the others.
 
 ## Due dates
 
