@@ -104,6 +104,33 @@ def test_username_differing_only_in_case_is_taken(anon):
     assert response.status_code == 409
 
 
+def test_simultaneous_registrations_of_one_name_get_409_not_500(anon, monkeypatch):
+    # Two requests for "Alice" and "alice" can both pass the "is it taken?"
+    # check before either has saved its account. Pretend that happened.
+    from src import auth
+
+    anon.post("/auth/register", json={"username": "Alice", "password": "password123"})
+
+    async def nobody_yet(db, column, value):
+        return None
+
+    monkeypatch.setattr(auth, "get_user_by", nobody_yet)
+    response = anon.post("/auth/register", json={"username": "alice", "password": "different1"})
+    assert response.status_code == 409
+    monkeypatch.undo()
+    assert anon.post("/auth/token", data={"username": "alice", "password": "password123"}).status_code == 200
+
+
+def test_registration_failing_for_another_reason_is_not_called_taken(anon, db):
+    # Say a later migration adds a required column that register() doesn't
+    # fill in. That must surface as an error, not as "That username is taken".
+    import sqlite3
+
+    run_db(db.run("ALTER TABLE user ADD COLUMN email VARCHAR CHECK (email IS NOT NULL)"))
+    with pytest.raises(sqlite3.IntegrityError, match="CHECK"):
+        anon.post("/auth/register", json={"username": "alice", "password": "password123"})
+
+
 def test_login_ignores_username_case(anon):
     anon.post("/auth/register", json={"username": "Alice", "password": "password123"})
     response = anon.post("/auth/token", data={"username": "alice", "password": "password123"})
