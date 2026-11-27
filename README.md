@@ -166,7 +166,13 @@ logins** from one address across all usernames, within 15 minutes, further
 attempts get **429 Too Many Requests** (with a `Retry-After` header) until
 the oldest failures are 15 minutes old. That includes the right password.
 A successful login clears the count for that username and address. Account
-deletion is guarded by the same limit.
+deletion is guarded by the same limit. Attempts refused with 429 aren't
+counted, so retrying while blocked doesn't make the block longer.
+
+The limit holds even when many guesses arrive at the same moment. Each
+attempt is written down as a failure *before* its (slow) password check, and
+only the first 5 (or 30) written get checked; the rest get 429. If the
+password was right, the attempt is taken back out.
 
 Failed attempts are stored in the database (the `login_failure` table; see
 [src/ratelimit.py](src/ratelimit.py)), not in memory. A Cloudflare Worker
