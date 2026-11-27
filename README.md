@@ -289,7 +289,35 @@ description, due date and **the username of whoever posted it**.
 - Only a pinned to-do can be public (otherwise **422**).
 - Removing the pin makes it private again, so re-pinning it later doesn't
   share it by surprise.
-- `GET /pins/public` lists every public pin with its owner's username.
+- `GET /pins/public` lists public pins with their owners' usernames: the
+  **newest 1,000** (by id), oldest first. Older ones are left out of the
+  reply, and nothing on the page says so. "Newest" means the to-do was
+  *created* most recently: an old to-do made public today still counts as
+  old. A later step could be to send only the pins inside the part of the
+  map you're looking at (a "bounding box"), so far more pins could exist
+  without making the reply bigger.
+
+### Limits on to-dos and pins
+
+So that one account can't make every user's page slow (or the server go
+past Cloudflare's free-plan limit of about 10 ms of CPU time per request),
+each user can have at most:
+
+| What | Limit | Counted when |
+|------|-------|--------------|
+| To-dos, pinned or not | **100** | creating a to-do |
+| Pins (to-dos with a location, public or private) | **20** | creating a pinned to-do, or adding a location to one |
+| Public pins | **10** | creating a public pin, or making a pin public |
+
+Going over one is a **403**, with a message saying which limit and what to
+do, e.g. "You can have at most 20 pins at a time. Remove a location from one
+to add another." The web page shows it in the red status line. Moving,
+renaming or ticking off a pin you already have always works, even at the
+limit. The numbers are constants near the top of
+[src/main.py](src/main.py).
+
+The page lists your to-dos with `GET /todos?limit=1000`. Since you can't have
+more than 100, that always gets all of them.
 
 ### Admins and moderation
 
@@ -378,7 +406,7 @@ the real thing.
 | POST   | `/auth/delete-account` | Delete an account and all its data | 204        |
 | GET    | `/todos`          | List to-dos, open first (`?done=`, `?limit=`, `?offset=`) | 200 |
 | PUT    | `/todos/order`    | Reorder to-dos (`{"ids": [3, 1, 2]}`) | 204          |
-| GET    | `/pins/public`    | Everyone's public pins, with usernames | 200         |
+| GET    | `/pins/public`    | The newest 1,000 public pins, with usernames | 200   |
 | DELETE | `/admin/pins/{id}` | Admins: delete a public pin (`{"reason": "...", "ban_days": 7}`) | 204 |
 | GET    | `/notices`        | Your unread notices                   | 200          |
 | POST   | `/notices/{id}/dismiss` | Mark a notice as read           | 204          |
