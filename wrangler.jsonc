@@ -17,6 +17,11 @@
 	"assets": {
 		"directory": "./src/static"
 	},
+	// Logs each request with its path, status, CPU time and wall time
+	// (Observability in the Cloudflare dashboard).
+	"observability": {
+		"enabled": true
+	},
 	"d1_databases": [
 		{
 			// The app reaches the database as env.DB (see src/database.py).
