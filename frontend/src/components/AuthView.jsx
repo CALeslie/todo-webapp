@@ -2,6 +2,7 @@
 import { useEffect, useRef, useState } from "react";
 import { api } from "../api.js";
 import DeleteAccountDialog from "./DeleteAccountDialog.jsx";
+import LegalLinks from "./LegalLinks.jsx";
 
 export default function AuthView({ message, onLoggedIn }) {
   const [mode, setMode] = useState("login"); // or "register"
@@ -60,6 +61,12 @@ export default function AuthView({ message, onLoggedIn }) {
                  value={password} onChange={(e) => setPassword(e.target.value)} />
         </label>
         <p className="status-line error" role="alert">{error}</p>
+        {!isLogin && (
+          <p className="agree">
+            By creating an account you agree to the <a href="/terms.html">terms of use</a> and
+            the <a href="/privacy.html">privacy policy</a>.
+          </p>
+        )}
         <button type="submit" className="primary">{isLogin ? "Log in" : "Create account"}</button>
       </form>
       <p className="switch">
@@ -69,6 +76,7 @@ export default function AuthView({ message, onLoggedIn }) {
       <p className="delete-link">
         <button type="button" className="link" onClick={() => setDeleting(true)}>Delete my account…</button>
       </p>
+      <LegalLinks />
 
       <DeleteAccountDialog
         open={deleting}
