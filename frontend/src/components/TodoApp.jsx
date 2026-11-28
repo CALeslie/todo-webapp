@@ -10,6 +10,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { api } from "../api.js";
 import { fromLocalInput, plural } from "../format.js";
+import LegalLinks from "./LegalLinks.jsx";
 import MapPanel from "./MapPanel.jsx";
 import NoticeDialog from "./NoticeDialog.jsx";
 import RemovePinDialog from "./RemovePinDialog.jsx";
@@ -200,6 +201,7 @@ export default function TodoApp({ onLogOut }) {
 
       <NoticeDialog notice={notices[0] ?? null} onDismiss={dismissNotice} />
       <RemovePinDialog pin={removing} onCancel={() => setRemoving(null)} onRemoved={pinRemoved} />
+      <LegalLinks />
     </main>
   );
 }

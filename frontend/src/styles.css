@@ -185,6 +185,11 @@ dialog label { display: block; margin: .8rem 0 .3rem; font-size: .85rem; color: 
 .auth .delete-link .link { color: var(--muted); }
 .auth .delete-link .link:hover { color: var(--danger); }
 .auth p.hint.notice-ok { color: var(--done); }
+.auth .agree { margin: 0 0 .6rem; font-size: .8rem; color: var(--muted); }
+.legal-links { margin: 1.5rem 0 0; text-align: center; font-size: .8rem; color: var(--muted); }
+.auth .legal-links { margin-top: .8rem; }
+.agree a, .legal-links a { color: var(--muted); }
+.agree a:hover, .legal-links a:hover { color: var(--accent-text); }
 dialog .status-line { margin: .5rem 0 0; min-height: 1.3rem; }
 dialog .warning { padding: .6rem .8rem; border-radius: 6px; background: rgba(255, 143, 163, .1);
                   border: 1px solid rgba(255, 143, 163, .35); }
