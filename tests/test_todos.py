@@ -569,6 +569,31 @@ def test_make_admin_refuses_a_name_two_accounts_share(tmp_path):
     old.close()
 
 
+def test_make_admin_command_explains_a_failed_migration(tmp_path, monkeypatch):
+    # A todos.db from before 0003 with two names differing only in case:
+    # the command should say what to do, not print a traceback.
+    import shutil
+    import sys
+
+    from src import make_admin
+    from src.database import MIGRATIONS_DIR, SQLiteDatabase, apply_migrations
+
+    old_migrations = tmp_path / "old"
+    old_migrations.mkdir()
+    for name in ["0001_initial.sql", "0002_login_failures.sql"]:
+        shutil.copy(MIGRATIONS_DIR / name, old_migrations / name)
+    path = tmp_path / "todos.db"
+    old = SQLiteDatabase(path)
+    apply_migrations(old, old_migrations)
+    run_db(old.run("INSERT INTO user (username, hashed_password, token_salt) VALUES ('Alice', 'h', 's'), ('alice', 'h', 's')"))
+    old.close()
+
+    monkeypatch.setattr(make_admin, "LOCAL_DATABASE", str(path))
+    monkeypatch.setattr(sys, "argv", ["make_admin", "alice"])
+    with pytest.raises(SystemExit, match="0003_username_nocase.sql"):
+        make_admin.main()
+
+
 def test_make_admin_reports_unknown_users(db):
     from src.make_admin import set_admin
 

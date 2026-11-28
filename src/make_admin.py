@@ -16,6 +16,7 @@ commands on the server (you) can create admins.
 
 import argparse
 import asyncio
+import sqlite3
 
 from src.database import LOCAL_DATABASE, Database, SQLiteDatabase, apply_migrations
 
@@ -43,8 +44,20 @@ def main() -> None:
 
     db = SQLiteDatabase(LOCAL_DATABASE)
     try:
-        apply_migrations(db)  # makes sure the tables exist
-        if not asyncio.run(set_admin(db, args.username, not args.remove)):
+        try:
+            apply_migrations(db)  # makes sure the tables exist
+        except sqlite3.IntegrityError as error:
+            # The only migration that can fail this way is 0003, when two
+            # usernames differ only in case.
+            raise SystemExit(
+                f"Couldn't update todos.db ({error}). Two usernames probably differ only in case: "
+                "see the comment at the top of migrations/0003_username_nocase.sql for how to fix that."
+            )
+        try:
+            found = asyncio.run(set_admin(db, args.username, not args.remove))
+        except ValueError as error:
+            raise SystemExit(str(error))
+        if not found:
             raise SystemExit(f"No user called {args.username!r}. They need to register first.")
     finally:
         db.close()
