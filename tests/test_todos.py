@@ -74,6 +74,77 @@ def test_duplicate_username_is_rejected(anon):
     assert response.status_code == 409
 
 
+@pytest.mark.parametrize("username", [
+    "\u0410lice",   # Cyrillic A, looks like "Alice"
+    "Alice\u200b",  # zero-width space on the end
+    "a l i c e",
+    "alice\n",
+    "al",           # too short
+])
+def test_username_must_be_letters_digits_and_a_few_symbols(anon, username):
+    response = anon.post("/auth/register", json={"username": username, "password": "password123"})
+    assert response.status_code == 422
+
+
+def test_username_may_use_dots_dashes_and_underscores(anon):
+    response = anon.post("/auth/register", json={"username": "Ada_L.ove-1", "password": "password123"})
+    assert response.status_code == 201
+
+
+def test_username_keeps_its_capitalization(anon):
+    response = anon.post("/auth/register", json={"username": "AliceSmith", "password": "password123"})
+    assert response.json()["username"] == "AliceSmith"
+    headers = login_headers(anon, "AliceSmith")
+    assert anon.get("/auth/me", headers=headers).json()["username"] == "AliceSmith"
+
+
+def test_username_differing_only_in_case_is_taken(anon):
+    anon.post("/auth/register", json={"username": "Alice", "password": "password123"})
+    response = anon.post("/auth/register", json={"username": "aLICE", "password": "different1"})
+    assert response.status_code == 409
+
+
+def test_simultaneous_registrations_of_one_name_get_409_not_500(anon, monkeypatch):
+    # Two requests for "Alice" and "alice" can both pass the "is it taken?"
+    # check before either has saved its account. Pretend that happened.
+    from src import auth
+
+    anon.post("/auth/register", json={"username": "Alice", "password": "password123"})
+
+    async def nobody_yet(db, column, value):
+        return None
+
+    monkeypatch.setattr(auth, "get_user_by", nobody_yet)
+    response = anon.post("/auth/register", json={"username": "alice", "password": "different1"})
+    assert response.status_code == 409
+    monkeypatch.undo()
+    assert anon.post("/auth/token", data={"username": "alice", "password": "password123"}).status_code == 200
+
+
+def test_registration_failing_for_another_reason_is_not_called_taken(anon, db):
+    # Say a later migration adds a required column that register() doesn't
+    # fill in. That must surface as an error, not as "That username is taken".
+    import sqlite3
+
+    run_db(db.run("ALTER TABLE user ADD COLUMN email VARCHAR CHECK (email IS NOT NULL)"))
+    with pytest.raises(sqlite3.IntegrityError, match="CHECK"):
+        anon.post("/auth/register", json={"username": "alice", "password": "password123"})
+
+
+def test_login_ignores_username_case(anon):
+    anon.post("/auth/register", json={"username": "Alice", "password": "password123"})
+    response = anon.post("/auth/token", data={"username": "alice", "password": "password123"})
+    assert response.status_code == 200
+    headers = {"Authorization": f"Bearer {response.json()['access_token']}"}
+    assert anon.get("/auth/me", headers=headers).json()["username"] == "Alice"
+
+
+def test_delete_account_ignores_username_case(anon):
+    anon.post("/auth/register", json={"username": "Alice", "password": "password123"})
+    assert delete_account(anon, "ALICE").status_code == 204
+    assert anon.post("/auth/token", data={"username": "Alice", "password": "password123"}).status_code == 401
+
+
 def test_short_password_is_rejected(anon):
     response = anon.post("/auth/register", json={"username": "alice", "password": "short"})
     assert response.status_code == 422
@@ -496,6 +567,58 @@ def test_me_says_who_is_admin(mod):
     assert client.get("/auth/me", headers=h["ada"]).json()["is_admin"] is True
     me = client.get("/auth/me", headers=h["alice"]).json()
     assert me["is_admin"] is False and me["public_ban_until"] is None
+
+
+def test_make_admin_ignores_username_case(anon, db):
+    from src.make_admin import set_admin
+
+    headers = login_headers(anon, "Ada")
+    assert run_db(set_admin(db, "ada", True))
+    assert anon.get("/auth/me", headers=headers).json()["is_admin"] is True
+
+
+def test_make_admin_refuses_a_name_two_accounts_share(tmp_path):
+    # Only possible before migration 0003, which makes such names unique.
+    import shutil
+
+    from src.database import MIGRATIONS_DIR, SQLiteDatabase, apply_migrations
+    from src.make_admin import set_admin
+
+    for name in ["0001_initial.sql", "0002_login_failures.sql"]:
+        shutil.copy(MIGRATIONS_DIR / name, tmp_path / name)
+    old = SQLiteDatabase(":memory:")
+    apply_migrations(old, tmp_path)
+    run_db(old.run("INSERT INTO user (username, hashed_password, token_salt) VALUES ('Alice', 'h', 's'), ('alice', 'h', 's')"))
+
+    with pytest.raises(ValueError, match="Alice, alice"):
+        run_db(set_admin(old, "ALICE", True))
+    assert run_db(old.all("SELECT username FROM user WHERE is_admin")) == []
+    old.close()
+
+
+def test_make_admin_command_explains_a_failed_migration(tmp_path, monkeypatch):
+    # A todos.db from before 0003 with two names differing only in case:
+    # the command should say what to do, not print a traceback.
+    import shutil
+    import sys
+
+    from src import make_admin
+    from src.database import MIGRATIONS_DIR, SQLiteDatabase, apply_migrations
+
+    old_migrations = tmp_path / "old"
+    old_migrations.mkdir()
+    for name in ["0001_initial.sql", "0002_login_failures.sql"]:
+        shutil.copy(MIGRATIONS_DIR / name, old_migrations / name)
+    path = tmp_path / "todos.db"
+    old = SQLiteDatabase(path)
+    apply_migrations(old, old_migrations)
+    run_db(old.run("INSERT INTO user (username, hashed_password, token_salt) VALUES ('Alice', 'h', 's'), ('alice', 'h', 's')"))
+    old.close()
+
+    monkeypatch.setattr(make_admin, "LOCAL_DATABASE", str(path))
+    monkeypatch.setattr(sys, "argv", ["make_admin", "alice"])
+    with pytest.raises(SystemExit, match="0003_username_nocase.sql"):
+        make_admin.main()
 
 
 def test_make_admin_reports_unknown_users(db):

@@ -2,12 +2,13 @@
 conversion, and migrations."""
 
 import asyncio
+import shutil
 import sqlite3
 from datetime import datetime, timedelta, timezone
 
 import pytest
 
-from src.database import D1Database, SQLiteDatabase, apply_migrations, from_db_datetime, to_db
+from src.database import MIGRATIONS_DIR, D1Database, SQLiteDatabase, apply_migrations, from_db_datetime, to_db
 from tests.fake_d1 import FakeD1Binding
 
 
@@ -40,9 +41,12 @@ def table_names(conn):
 # --- Migrations -----------------------------------------------------------------
 
 
+ALL_MIGRATIONS = ["0001_initial.sql", "0002_login_failures.sql", "0003_username_nocase.sql"]
+
+
 def test_migrations_create_tables_once():
     db = SQLiteDatabase(":memory:")
-    assert apply_migrations(db) == ["0001_initial.sql", "0002_login_failures.sql"]
+    assert apply_migrations(db) == ALL_MIGRATIONS
     assert apply_migrations(db) == []
     assert {"user", "todo", "notice", "login_failure", "d1_migrations"} <= table_names(db.connection)
 
@@ -81,7 +85,7 @@ def test_existing_sqlmodel_database_opens_intact(tmp_path):
     conn.close()
 
     db = SQLiteDatabase(path)
-    assert apply_migrations(db) == ["0001_initial.sql", "0002_login_failures.sql"]
+    assert apply_migrations(db) == ALL_MIGRATIONS
     row = run(db.first("SELECT * FROM todo"))
     assert row == {
         "title": "Old one", "description": None, "done": 0, "id": 7, "user_id": 1, "position": 3,
@@ -89,6 +93,36 @@ def test_existing_sqlmodel_database_opens_intact(tmp_path):
     }
     assert from_db_datetime(row["due_at"]) == datetime(2026, 12, 1, 19, tzinfo=timezone.utc)
     assert run(db.first("SELECT username FROM user")) == {"username": "ada"}
+    db.close()
+
+
+def test_usernames_are_unique_ignoring_case():
+    db = make_sqlite()
+    run(db.run("INSERT INTO user (username, hashed_password, token_salt) VALUES ('Ada', 'h', 's')"))
+    with pytest.raises(sqlite3.IntegrityError):
+        run(db.run("INSERT INTO user (username, hashed_password, token_salt) VALUES ('ada', 'h', 's')"))
+    db.close()
+
+
+def test_case_clash_stops_the_nocase_migration_and_changes_nothing(tmp_path):
+    # A database from before 0003, holding two names that differ only in case.
+    for name in ALL_MIGRATIONS[:2]:
+        shutil.copy(MIGRATIONS_DIR / name, tmp_path / name)
+    db = SQLiteDatabase(":memory:")
+    apply_migrations(db, tmp_path)
+    run(db.run("INSERT INTO user (username, hashed_password, token_salt) VALUES ('Alice', 'h', 's'), ('alice', 'h', 's')"))
+
+    with pytest.raises(sqlite3.IntegrityError):
+        apply_migrations(db)
+
+    assert not db.connection.in_transaction
+    indexes = {row["name"] for row in run(db.all("SELECT name FROM sqlite_master WHERE type = 'index'"))}
+    assert "ix_user_username" in indexes and "ix_user_username_nocase" not in indexes
+    assert [row["name"] for row in run(db.all("SELECT name FROM d1_migrations"))] == ALL_MIGRATIONS[:2]
+
+    # Once one is renamed, the migration goes through.
+    run(db.run("UPDATE user SET username = 'alice2' WHERE username = 'alice'"))
+    assert apply_migrations(db) == ["0003_username_nocase.sql"]
     db.close()
 
 

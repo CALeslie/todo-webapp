@@ -163,10 +163,14 @@ def apply_migrations(db: SQLiteDatabase, folder: Path = MIGRATIONS_DIR) -> list[
             continue
         name = path.name.replace("'", "''")
         # One transaction: the file's changes and the note that it was applied.
-        conn.executescript(
-            f"BEGIN;\n{path.read_text(encoding='utf-8')}\n"
-            f"INSERT INTO d1_migrations (name) VALUES ('{name}');\nCOMMIT;"
-        )
+        try:
+            conn.executescript(
+                f"BEGIN;\n{path.read_text(encoding='utf-8')}\n"
+                f"INSERT INTO d1_migrations (name) VALUES ('{name}');\nCOMMIT;"
+            )
+        except Exception:
+            conn.rollback()  # a failed file changes nothing
+            raise
         applied.append(path.name)
     return applied
 

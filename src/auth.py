@@ -86,9 +86,11 @@ def create_access_token(user: User, secret_key: str) -> str:
 
 
 async def get_user_by(db: Database, column: str, value) -> User | None:
-    """Load one user by "id" or "username", or None if there's no such user."""
+    """Load one user by "id" or "username", or None if there's no such user.
+    Usernames match whatever their capitalization."""
     assert column in ("id", "username")  # never paste anything else into SQL
-    row = await db.first(f"SELECT * FROM user WHERE {column} = ?", value)
+    collate = " COLLATE NOCASE" if column == "username" else ""
+    row = await db.first(f"SELECT * FROM user WHERE {column} = ?{collate}", value)
     return None if row is None else User.model_validate(row)
 
 
@@ -166,10 +168,20 @@ async def register(payload: UserCreate, db: DbDep, request: Request):
 
     is_first_user = await db.first("SELECT id FROM user LIMIT 1") is None
     user = User(username=payload.username, hashed_password=await passwords.hash_password(payload.password))
-    user.id = await db.run(
-        "INSERT INTO user (username, hashed_password, is_admin, public_ban_until, token_salt) VALUES (?, ?, ?, ?, ?)",
+    # The check above can miss a registration of the same name that arrived
+    # at the same moment. So the insert checks again, in the same statement,
+    # and inserts nothing (RETURNING gives back no row) if the name is taken.
+    # Any other problem still raises an error.
+    inserted = await db.first(
+        "INSERT INTO user (username, hashed_password, is_admin, public_ban_until, token_salt)"
+        " SELECT ?, ?, ?, ?, ? WHERE NOT EXISTS (SELECT 1 FROM user WHERE username = ? COLLATE NOCASE)"
+        " RETURNING id",
         user.username, user.hashed_password, user.is_admin, user.public_ban_until, user.token_salt,
+        user.username,
     )
+    if inserted is None:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="That username is taken")
+    user.id = inserted["id"]
 
     # To-dos made before accounts existed have no owner. Give them to the
     # first person who registers, so they aren't lost. (A separate step,
